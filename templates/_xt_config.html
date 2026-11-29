@@ -1,0 +1,80 @@
+{#- The Cross Learning Model's Configuration sub-tab: everything that
+    shapes the recommendations, in one place — the questions the model
+    is asking, the evaluation settings, the staffing policies, owners and
+    lending order from answers, and what feedback has taught it. The
+    Standards sub-tab shows a one-line summary of what is in force. -#}
+{% set v = sv %}
+{% set bar_pct = (v.settings.coverage_bar * 100) | round | int %}
+<div class="xs-head">
+  <h2 class="xs-title">Configuration</h2>
+  <p class="xs-sub">What the recommendations are built on. Changes here apply to the Standards tab, the AI's predictions
+    and the day plan at once.</p>
+</div>
+
+<section class="xs-card xs-questions" id="xs-questions">
+  <h3>Questions{% if v.questions %} <span class="xs-count">{{ v.questions | length }}</span>{% endif %}</h3>
+  {% if v.sample %}
+  <p class="xs-sub">Questions are off on sample data — an answer would teach the real site about an invented one.</p>
+  {% elif v.questions %}
+  <p class="xs-sub">Gaps the arithmetic can see but cannot close by itself. Each answer is applied where it can be and
+    handed to the AI as context for its predictions and explanations.</p>
+  <ol class="xs-q-list">
+    {% for q in v.questions %}
+    <li class="xs-q">
+      <form method="POST" action="{{ url_for('xt_answer_save') }}">
+        <input type="hidden" name="qid" value="{{ q.id }}">
+        <input type="hidden" name="question" value="{{ q.text }}">
+        <p class="xs-q-text"><strong>{{ q.text }}</strong></p>
+        <p class="xs-q-why">{{ q.why }}</p>
+        <div class="xs-q-answer">
+          {% if q.options %}
+          <label class="xs-q-field"><span class="sr-only">Answer</span>
+            <select name="value"><option value="">Choose…</option>
+              {% for value, label in q.options %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
+          {% endif %}
+          {% if q.free or not q.options %}
+          <label class="xs-q-field xs-q-note"><span class="sr-only">In your words</span>
+            <input type="text" name="note" maxlength="1000" placeholder="{{ 'Prime Day = 07-08 to 07-12 protect' if q.kind == 'season' else 'In your words (optional)' }}"></label>
+          {% endif %}
+          <button class="btn btn-gold btn-sm" type="submit">Answer</button>
+        </div>
+      </form>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="xs-sub">No open questions: nothing the arithmetic can see is missing.</p>
+  {% endif %}
+  {% if v.answers %}
+  <details class="xs-q-done"><summary>Answered ({{ v.answers | length }})</summary>
+    <ul>
+      {% for qid, a in v.answers.items() %}
+      <li><span>{{ a.question or qid }}</span> — <strong>{{ a.value or '' }}</strong>{% if a.note %} “{{ a.note }}”{% endif %}
+        <span class="xm-dim">{{ (a.at or '')[:10] }}{% if a.by %} · {{ a.by }}{% endif %}</span>
+        <form method="POST" action="{{ url_for('xt_answer_save') }}" class="xs-inline">
+          <input type="hidden" name="qid" value="{{ qid }}"><input type="hidden" name="action" value="forget">
+          <button class="btn btn-ghost btn-sm" type="submit">Forget</button></form></li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</section>
+
+{% include "_xt_config_settings.html" %}
+{% include "_xt_policies.html" %}
+
+{% if v.settings.owner_overrides or v.settings.lend_priority %}
+<section class="xs-card" id="xs-answers-applied">
+  <h3>Set by your answers</h3>
+  <ul class="xs-applied">
+    {% for process, dept in v.settings.owner_overrides.items() %}<li><strong>{{ process }}</strong> is owned by {{ dept }}.</li>{% endfor %}
+    {% for key, order in v.settings.lend_priority.items() %}<li>When {{ key.split('|')[0] }} cannot spare enough on {{ key.split('|')[1] }}s, <strong>{{ order | join(', ') }}</strong> comes first.</li>{% endfor %}
+  </ul>
+  <p class="xm-dim">Forget the answer under Questions → Answered to undo one.</p>
+</section>
+{% endif %}
+
+{% include "_xt_learning.html" %}
+
+<p class="xs-sub">The FCLM sync — what is read, how far back, management areas — is set on
+  <a href="{{ url_for('ld_settings', tab='data') }}#fclm-sync">L&amp;D Settings → Data Upload</a>.</p>

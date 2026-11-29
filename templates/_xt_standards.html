@@ -37,7 +37,7 @@
     {% else %}<input type="hidden" name="weeks" value="{{ v.weeks }}">{% endif %}
     <label class="xs-chip xs-toggle"><input type="checkbox" name="sample" value="1" {{ 'checked' if v.sample }} onchange="this.form.submit()"> Sample data</label>
     <span class="xs-actions">
-      <a class="btn btn-ghost btn-sm" href="#xs-config" onclick="document.getElementById('xs-config').open = true">Configuration</a>
+      <a class="btn btn-ghost btn-sm" href="{{ url_for('cross_training', tab='model', mview='config', sample='1' if v.sample else None) }}">Configuration{% if v.questions %} · {{ v.questions | length }} question{{ 's' if v.questions | length != 1 }}{% endif %}</a>
       <button class="btn btn-gold btn-sm" type="submit">Run evaluation</button>
     </span>
   </form>
@@ -65,7 +65,8 @@
     <a href="{{ url_for('ld_settings', tab='data') }}#planning-data">Settings → Data Upload</a>, or switch on
     <strong>Sample data</strong> above to see how it works.</p>
 </div>
-{% include "_xt_policies.html" %}
+{% include "_xt_context_strip.html" %}
+{% include "_xt_path_overview.html" %}
 {% include "_xt_labour_mix.html" %}
 {% else %}
 {% set r = v.result %}
@@ -75,6 +76,9 @@
   <span><strong>{{ r.changes | length }}</strong> change{{ 's' if r.changes | length != 1 }} proposed ·
     <strong>{{ r.kept }}</strong> kept{% if r.no_data %} · {{ r.no_data }} without data{% endif %}</span>
 </div>
+
+{% include "_xt_context_strip.html" %}
+{% include "_xt_path_overview.html" %}
 
 <div class="xs-layout">
   <section class="xs-card xs-grid-card">
@@ -129,6 +133,7 @@
           {% for line in c.evidence[:2] %}<p>{{ line }}</p>{% endfor %}
         </div>
         {% if v.llm_enabled %}<div data-llm-slot="aiwhy:{{ c.id }}"></div>{% endif %}
+        <a class="xs-full" href="{{ url_for('xt_standard_detail', cell=c.id, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}">Full argument &amp; evidence, shift by shift <span aria-hidden="true">→</span></a>
         {% if c.evidence | length > 2 %}
         <details class="xs-more"><summary>All the evidence</summary>
           {% for line in c.evidence %}<p>{{ line }}</p>{% endfor %}
@@ -138,41 +143,7 @@
         <p class="xs-fb-past">{{ {'agree': 'Agreed', 'disagree': 'Disagreed', 'applied': 'Applied'}[fb.decision] }}
           {{ (fb.created_at or '')[:10] }}{% if fb.created_by %} by {{ fb.created_by }}{% endif %}{% if fb.reason %}: “{{ fb.reason }}”{% endif %}</p>
         {% endfor %}
-        {% if can_manage_xt and v.sample %}
-        <p class="xs-fb-past">Feedback is off on sample data — it would teach the real site about invented people.</p>
-        {% elif can_manage_xt %}
-        {% set predicted = c.alternative.coverage if c.verdict == 'switch' and c.alternative else c.best_coverage %}
-        <details class="xs-fb"><summary>Your call</summary>
-          <form method="POST" action="{{ url_for('xt_feedback_save') }}">
-            <input type="hidden" name="back" value="{{ request.full_path }}">
-            <input type="hidden" name="anchor" value="why-{{ c.id | replace('|', '-') | replace(' ', '_') }}">
-            <input type="hidden" name="process" value="{{ c.process }}">
-            <input type="hidden" name="shift" value="{{ c.shift }}">
-            <input type="hidden" name="basis" value="{{ v.basis }}">
-            <input type="hidden" name="verdict" value="{{ c.verdict }}">
-            <input type="hidden" name="current_target" value="{{ c.target }}">
-            <input type="hidden" name="proposed_target" value="{{ c.new_target if c.new_target is not none else '' }}">
-            <input type="hidden" name="predicted_coverage" value="{{ predicted if predicted is not none else '' }}">
-            <input type="hidden" name="sources" value="{{ ((c.alternative and c.verdict == 'switch') and [c.alternative.department] or c.sources) | join('|') }}">
-            <div class="xs-fb-choice">
-              <label><input type="radio" name="decision" value="agree" required> Agree</label>
-              <label><input type="radio" name="decision" value="disagree"> Disagree</label>
-              <label><input type="radio" name="decision" value="applied"> I've applied it</label>
-            </div>
-            <label class="xs-fb-field">Why <select name="reason_kind"><option value="">—</option>
-              {% for k, label in v.learning.reasons.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}</select></label>
-            <div class="xs-fb-lend">
-              <label class="xs-fb-field">Department that cannot lend <select name="lend_department"><option value="">—</option>
-                {% for d in v.departments %}<option value="{{ d }}" {{ 'selected' if c.sources and c.sources[0] == d }}>{{ d }}</option>{% endfor %}</select></label>
-              <span class="xs-fb-days">{% for wd in v.learning.weekdays %}<label><input type="checkbox" name="lend_weekday" value="{{ loop.index0 }}"> {{ wd }}</label>{% endfor %}</span>
-              <label><input type="radio" name="lend_scope" value="shift" checked> this shift</label>
-              <label><input type="radio" name="lend_scope" value="all"> every shift</label>
-            </div>
-            <label class="xs-fb-field">In your words <textarea name="reason" rows="2" maxlength="1000" placeholder="e.g. RSP is short every Monday because of the inbound peak"></textarea></label>
-            <button class="btn btn-gold btn-sm" type="submit">Save</button>
-          </form>
-        </details>
-        {% endif %}
+        {% include "_xt_feedback_form.html" %}
       </li>
       {% endfor %}
     </ol>
@@ -284,28 +255,7 @@
 </article>
 {% endif %}
 
-{% include "_xt_policies.html" %}
 
-{% if can_manage_xt %}
-<details class="xi-more" id="xs-config">
-  <summary>Configuration</summary>
-  <form method="POST" action="{{ url_for('xt_eval_config_save') }}" class="xs-config">
-    <label>Coverage bar (%) <input type="number" name="coverage_bar" min="50" max="100" step="1" value="{{ bar_pct }}"></label>
-    <label>Absence where it cannot be measured (%) <input type="number" name="absence_pct" min="0" max="60" step="0.5" value="{{ v.settings.absence_pct }}"></label>
-    <label>Default window (weeks) <input type="number" name="window_weeks" min="2" max="52" step="1" value="{{ v.settings.window_weeks }}"></label>
-    <label>Training hours a person <input type="number" name="default_train_hours" min="1" max="400" step="1" value="{{ v.settings.default_train_hours | round | int }}"></label>
-    <label>Protect pools this many weeks before a season <input type="number" name="protect_weeks" min="0" max="26" step="1" value="{{ v.settings.protect_weeks }}"></label>
-    <label class="xs-wide">Seasons, one per line, month-day to month-day. "protect" holds every cross-training pool on and before it.
-      <textarea name="seasons" rows="2" placeholder="Peak = 11-20 to 01-03 protect">{{ v.settings.season_text }}</textarea></label>
-    <label class="xs-wide">FCLM function → process, one per line (for associate-day files that only carry FCLM names)
-      <textarea name="function_map" rows="4" placeholder="RF Pick = Pick&#10;MultiLowDensityPick = Pick">{% for k, p in function_map.items() %}{{ k }} = {{ p }}
-{% endfor %}</textarea></label>
-    <div><button class="btn btn-gold btn-sm" type="submit">Save</button></div>
-  </form>
-</details>
-{% endif %}
-
-{% include "_xt_learning.html" %}
 
 <details class="xi-more" id="xs-assumptions">
   <summary>Evidence &amp; assumptions</summary>

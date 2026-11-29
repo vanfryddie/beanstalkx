@@ -207,6 +207,51 @@
 </div>
 {% endif %}
 
+<h3 class="dash-section-label" id="rates">Rates per process: veterans and cross-trainees</h3>
+{% set ri = rate_insights %}
+{% if ri and ri.rows %}
+<p class="xi-note">Units an hour on each process from the FCLM history, {{ ri.window[0] }} to {{ ri.window[1] }}.
+  Veterans are its owning department; cross-trainees are everyone else. A rate resting on under
+  {{ ri.min_hours | int }} hours is not shown. The Cross Learning Model plans with these rates, and reads a shift
+  missed on rate rather than people from the same split.</p>
+<p class="xi-rate-legend"><span class="xi-key-vet">Veterans</span><span class="xi-key-xt">Cross-trainees</span></p>
+<div class="dash-table-scroll">
+  <table class="dash-table xi-table xi-rates">
+    <thead><tr><th scope="col">Process</th><th scope="col">Owner</th>
+      <th scope="col" class="num">Veterans</th><th scope="col" class="num">Cross-trainees</th>
+      <th scope="col" class="num">Cross-trainees vs veterans</th><th scope="col" class="num">Plan</th>
+      <th scope="col"><span class="sr-only">Comparison</span></th></tr></thead>
+    <tbody>
+      {% for r in ri.rows %}
+      <tr>
+        <th scope="row">{{ r.process }}
+          {% if r.shifts | length > 1 or r.by_department %}
+          <details class="xi-rate-more"><summary>by shift and department</summary>
+            <ul>
+              {% for s in r.shifts %}<li>{{ s.shift | capitalize }}: veterans {{ s.vet.rate if s.vet.rate is not none else '—' }}
+                <span class="dash-muted">({{ s.vet.hours }} h)</span>, cross-trainees {{ s.xt.rate if s.xt.rate is not none else '—' }}
+                <span class="dash-muted">({{ s.xt.hours }} h)</span></li>{% endfor %}
+              {% for dpt in r.by_department %}<li>From {{ dpt.department }}: {{ dpt.rate if dpt.rate is not none else '—' }}
+                <span class="dash-muted">({{ dpt.hours }} h)</span></li>{% endfor %}
+            </ul></details>{% endif %}</th>
+        <td>{{ r.owner or '—' }}</td>
+        <td class="num mono">{{ r.vet.rate if r.vet.rate is not none else '—' }} <em class="dash-muted">{{ r.vet.hours }} h</em></td>
+        <td class="num mono">{{ r.xt.rate if r.xt.rate is not none else '—' }} <em class="dash-muted">{{ r.xt.hours }} h</em></td>
+        <td class="num mono">{% if r.xt_vs_vet is not none %}{{ '%+d' % r.xt_vs_vet }}%{% else %}—{% endif %}</td>
+        <td class="num mono">{{ r.plan_rate if r.plan_rate is not none else '—' }}</td>
+        <td class="xi-rate-bars" aria-hidden="true">
+          <span class="xi-bar-vet" style="width:{{ ((r.vet.rate or 0) / ri.top * 100) | round(1) }}%"></span>
+          <span class="xi-bar-xt" style="width:{{ ((r.xt.rate or 0) / ri.top * 100) | round(1) }}%"></span>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="xi-note">No FCLM hours on processes yet: the rates appear once the sync has stored some history.</p>
+{% endif %}
+
 <h3 class="dash-section-label">Volume per process</h3>
 {% if ins.volume_coverage.rows %}
 <p class="xi-note">

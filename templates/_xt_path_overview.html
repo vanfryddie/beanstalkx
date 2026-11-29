@@ -1,0 +1,39 @@
+{#- The Cross-Training Standards tab's path overview, mirrored here with
+    the replay's recommendation beside each shift. The recommended target
+    is the blue link: it opens that standard's full argument and evidence,
+    shift by shift. -#}
+{% if v.path_overview %}
+<section class="xs-card xs-ov" id="xs-overview">
+  <h3>Standards path overview</h3>
+  <p class="xs-sub">Every path on the Cross-Training Standards tab, trained now against target, with what the replay
+    recommends in <span class="xs-rec-key">blue</span>. Click a recommendation for the full argument and evidence.</p>
+  {% for group in v.path_overview %}
+  <h4 class="xs-ov-group">{{ group.title }}</h4>
+  <div class="xs-ov-list">
+    {% for row in group.rows %}
+    <article class="xs-ov-row">
+      <div class="xs-ov-name"><strong>{{ row.label }}</strong>
+        <span class="xm-dim">{{ row.sources | join(' + ') or 'no source' }} → {{ row.process or '?' }}</span></div>
+      <div class="xs-ov-shifts">
+        {% for sh in ['early', 'late', 'night'] %}
+        {% set x = row.shifts.get(sh) %}
+        <div class="xs-ov-shift">
+          <span class="xs-ov-sh">{{ sh | capitalize }}</span>
+          {% if x %}
+          <span class="xs-ov-now"><b>{{ x.trained }}</b> trained · target {{ x.target }}</span>
+          {% if x.cell_id %}
+          <a class="xs-rec {{ 'is-changed' if x.changed }}" href="{{ url_for('xt_standard_detail', cell=x.cell_id, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}"
+             aria-label="Recommended {{ x.rec_target }} for {{ row.label }}, {{ sh }} — full argument and evidence">{{ x.rec_target if x.rec_target is not none else '—' }}</a>
+          <span class="xs-ov-why">{{ x.rec_label }}{% if x.shared %} · shared target{% endif %}</span>
+          {% elif not v.ready %}<span class="xm-dim">no recommendation until there is FCLM history to replay</span>
+          {% else %}<span class="xm-dim">not evaluated — no volume matches this process</span>{% endif %}
+          {% else %}<span class="xm-dim">—</span>{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% endfor %}
+</section>
+{% endif %}

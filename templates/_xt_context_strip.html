@@ -1,0 +1,11 @@
+{#- What the recommendations are judged under, in one line, with the
+    way to change it. The settings themselves live on Configuration. -#}
+{% set st = v.settings %}
+<p class="xs-context">
+  <span><strong>{{ (v.policy_rules | selectattr('kind') | list) | length }}</strong> staffing polic{{ 'y' if (v.policy_rules | selectattr('kind') | list) | length == 1 else 'ies' }}</span>
+  {% for season in st.seasons %}<span>{{ season.name }} {{ season.start }} to {{ season.end }}{% if season.protect %}, protected{% endif %}</span>{% endfor %}
+  <span>{{ st.default_train_hours | round | int }} h training a person</span>
+  <span>targets kept under {{ st.min_shifts }} shifts of evidence</span>
+  <span>bar {{ (st.coverage_bar * 100) | round | int }}%</span>
+  <a href="{{ url_for('cross_training', tab='model', mview='config', sample='1' if v.sample else None) }}">{% if v.questions %}{{ v.questions | length }} question{{ 's' if v.questions | length != 1 }} would sharpen these →{% else %}Configuration →{% endif %}</a>
+</p>

@@ -7,6 +7,16 @@
     somebody is asked to act on has to be arguable, and a recommendation
     whose reasoning is hidden is an opinion with a number on it. -#}
 
+{% set mview = sv.mview if sv else 'standards' %}
+<nav class="xs-subtabs" aria-label="Cross Learning Model">
+  <a href="{{ url_for('cross_training', tab='model', sample='1' if sv and sv.sample else None) }}" class="{{ 'active' if mview == 'standards' }}"
+     {{ 'aria-current=page' if mview == 'standards' }}>Standards &amp; evidence</a>
+  <a href="{{ url_for('cross_training', tab='model', mview='config', sample='1' if sv and sv.sample else None) }}" class="{{ 'active' if mview == 'config' }}"
+     {{ 'aria-current=page' if mview == 'config' }}>Configuration{% if sv and sv.questions %} <span class="xs-count">{{ sv.questions | length }}</span>{% endif %}</a>
+</nav>
+{% if mview == 'config' %}
+{% include "_xt_config.html" %}
+{% else %}
 {% include "_xt_standards.html" %}
 
 <details class="xi-more clm-legacy" id="clm-detail" {{ 'open' if forecast or request.args.get('fc_path') }}>
@@ -329,4 +339,5 @@
   {% endif %}
 })();
 </script>
+{% endif %}
 {% endif %}

@@ -1856,6 +1856,11 @@ VIEW_MEMORY_TOTAL = 1400
 # Not filters: `reset` is the instruction to forget, and `_fields` is how
 # a form says which inputs it owns (see _sticky_filters).
 VIEW_MEMORY_CONTROLS = ("reset", "_fields")
+# Not remembered either: which half of a tab is open is where someone is,
+# not a filter they chose. Remembering the Cross Learning Model's
+# Configuration view sent every later link to the tab — the Standards
+# sub-tab's own among them — straight back to Configuration.
+VIEW_MEMORY_EPHEMERAL = ("mview",)
 
 
 def _sticky_filters(name):
@@ -1896,8 +1901,9 @@ def _sticky_filters(name):
         # what stops this bouncing.
         return redirect(request.path + "?" + urlencode(incoming + restored))
 
-    if incoming:
-        _remember_view(memory, name, urlencode(incoming))
+    kept = [(k, v) for k, v in incoming if k not in VIEW_MEMORY_EPHEMERAL]
+    if kept:
+        _remember_view(memory, name, urlencode(kept))
     return None
 
 
@@ -3465,6 +3471,7 @@ def cross_training():
         xt_change_fields=db.XT_CHANGE_FIELDS,
         insights=(build_xt_insights(insights_period, scenario=scenario)
                   if tab == "insights" else None),
+        rate_insights=_xt_rate_insights(scenario) if tab == "insights" else None,
         model=model,
         sv=standards_view,
         function_map=db.get_function_process_map() if tab == "model" else {},
@@ -3705,7 +3712,7 @@ def _xt_defined_paths(scenario):
     for standard in db.get_xt_standards(scenario=scenario):
         for shift, state in standard["shifts"].items():
             paths.append({
-                "kind": "standard", "id": standard["id"], "key": standard["key"],
+                "kind": "standard", "id": standard["id"], "key": standard["key"], "group": standard.get("group"),
                 "label": standard["label"], "process": process_by_id.get(standard["id"]),
                 "shift": shift, "target": state["target"], "trained": state["actual"],
                 "gap": state["gap"], "headcount": state["headcount"],
@@ -3965,6 +3972,18 @@ def _zip_points(labels, values):
     return [{"label": label, "value": value}
             for label, value in zip(labels or [], values or [])
             if value is not None]
+
+
+def _xt_rate_insights(scenario):
+    """Average veteran and cross-trainee rate per process, from the same
+    FCLM history the Cross Learning Model replays (the last quarter)."""
+    try:
+        paths = _xt_paths_with_sources(scenario)
+        prep, _memo = _xt_prepared(False, XT_MIX_WEEKS, paths, db.get_xt_cost_model()["shift_hours"])
+        return xt_planning.rate_table(prep)
+    except Exception:
+        application.logger.exception("Rate insights failed")
+        return {"rows": [], "top": 1, "window": None, "min_hours": 8}
 
 
 def build_xt_insights(period="week", scenario="general"):
@@ -5225,6 +5244,15 @@ XT_EVAL_WINDOWS = (4, 8, 13, 26)
 XT_MIX_WEEKS = 14
 
 
+def _json_setting(key):
+    """An app setting holding a JSON object, or {} if unset or unreadable."""
+    try:
+        value = json.loads(db.get_app_setting(key) or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _xt_eval_settings():
     """The evaluation's knobs, from app_settings, each clamped to a range
     where it still means something."""
@@ -5249,6 +5277,9 @@ def _xt_eval_settings():
         "policies": policies, "policy_text": policy_text, "bad_policies": bad_policies,
         "seasons": seasons, "season_text": season_text, "bad_seasons": bad_seasons,
         "protect_weeks": int(setting("xt_protect_weeks", 8, 0, 26)),
+        "min_shifts": int(setting("xt_min_shifts", xt_planning.DEFAULTS["min_shifts"], 1, 60)),
+        "lend_priority": _json_setting("xt_lend_priority"),
+        "owner_overrides": _json_setting("xt_process_owners"),
         "default_train_hours": cost["default_train_hours"],
         "hourly_cost": cost["hourly_cost"],
         "train_hours": {(name or "").strip().lower(): row.get("train_hours")
@@ -5269,8 +5300,13 @@ def _xt_prepared(sample, weeks, paths, shift_hours):
     conn.close()
     fingerprint = tuple(sorted((p.get("process") or "", p["shift"], p.get("target") or 0,
                                 tuple(p.get("source_departments") or [])) for p in paths))
+    # The lending rules and owner answers are part of the prepared data.
+    # Saving one clears this worker's cache only; the others would serve
+    # the old rules until the next upload, so they are part of the key.
+    context = repr((sorted((r["department"], r.get("shift") or "", tuple(r["weekdays"]))
+                           for r in db.get_lend_rules()), db.get_app_setting("xt_process_owners")))
     key = (db.get_current_site(), bool(sample), weeks, newest, date.today().isoformat(),
-           hash(fingerprint), shift_hours)
+           hash(fingerprint), shift_hours, context)
     if key not in _XT_PREP_CACHE:
         if len(_XT_PREP_CACHE) > 6:
             _XT_PREP_CACHE.clear()
@@ -5312,10 +5348,21 @@ def _xt_cell_text(cell, bar):
         line = f"Hire {cell.get('hire') or '?'} veterans"
     elif verdict == "hold":
         line = f"Hold for {cell.get('season') or 'the season'} · replay says {cell.get('held_from')}"
+    elif verdict == "fix_rate":
+        line = f"Keep {cell['target']} · fix the rate first"
     elif verdict == "home_only":
         line = "Home team only" + (f" · hire {cell['hire']}" if cell.get("hire") else " · remove standard")
     else:
-        line = "No data to judge"
+        # No data is no reason to change a target: it is kept, and the
+        # line says why rather than leaving the cell blank.
+        line = f"Keep {cell['target']} · no data to judge"
+    if cell.get("thin_from"):
+        line = f"Keep {cell['target']} · too few shifts ({cell['days']})"
+    if cell.get("not_run"):
+        line = "Not run on this shift (your answer)"
+    if cell.get("contention") and cell.get("shared_coverage") is not None \
+            and cell["shared_coverage"] < (cell.get("coverage") or 0):
+        line += " · shared spare"
     if cell.get("training_hours"):
         line += f" · {cell['training_hours']:g} h training"
     return f"{sources} · {cell['target']}", line
@@ -5337,6 +5384,9 @@ def _xt_change_headline(cell):
         where = cell["owner"] if (cell["owner"] or "").lower() == cell["process"].lower() \
             else f"{cell['owner']} for {cell['process']}"
         return f"Hire {cell.get('hire') or '?'} veterans into {where}"
+    if v == "fix_rate":
+        return (f"Keep {sources} → {cell['process']} at {cell['target']}: the misses were rate, not people "
+                f"(the replay alone: {cell.get('rate_from')})")
     if v == "hold":
         return (f"Hold {sources} → {cell['process']} at {cell['target']} through {cell.get('season')}"
                 f" (replay alone: {cell.get('held_from')})")
@@ -5371,9 +5421,13 @@ def build_standards_view(scenario="general"):
             "result": None, "rows": [], "changes": [], "day_plan": None, "departments": [],
             "llm_enabled": bedrock_client.enabled(), "basis": basis, "scenario": None,
             "scenarios": db.list_scenarios(), "forecast": [], "editing": None,
-            "policy_rules": [], "policy_processes": [], "unmatched_policies": []}
+            "policy_rules": [], "policy_processes": [], "unmatched_policies": [],
+            "path_overview": [], "questions": [], "answers": {}, "mview": _xt_mview()}
     view["policy_rules"] = _xt_policy_rules(settings["policy_text"])
     if not (ready or sample):
+        # The paths are still worth seeing, trained against target, before
+        # there is anything to replay; the recommendations say so.
+        view["path_overview"] = _xt_path_overview(paths, {"cells": {}})
         return view
     # A scenario is judged on the longer window: its weekday profiles,
     # rates and forecasts learn from a quarter rather than the replay's
@@ -5410,7 +5464,8 @@ def build_standards_view(scenario="general"):
                 # Policies, seasons and training hours change verdicts, so a
                 # saved edit must not be answered from the old evaluation.
                 repr(sorted(settings["policies"].items())), settings["season_text"], settings["protect_weeks"],
-                settings["default_train_hours"], repr(sorted(settings["train_hours"].items())))
+                settings["default_train_hours"], repr(sorted(settings["train_hours"].items())),
+                settings["min_shifts"], repr(sorted(settings["lend_priority"].items())))
     if eval_key not in memo["evaluations"]:
         memo["evaluations"][eval_key] = xt_planning.evaluate(prep, paths, settings, department, shift, scenario)
     result = memo["evaluations"][eval_key]
@@ -5423,6 +5478,15 @@ def build_standards_view(scenario="general"):
     view["unmatched_policies"] = xt_planning.unmatched_policies(prep, settings["policies"])
     view["policy_rules"] = _xt_policy_rules(settings["policy_text"], prep)
     view["policy_processes"] = sorted({n for n in prep.process_names.values() if n}, key=str.lower)
+    answers = _json_setting("xt_answers")
+    view["answers"] = answers
+    for cell in result["cells"].values():
+        # A manager's "it does not run on this shift" is a fact the
+        # replay cannot see: the standard can go, whatever the data says.
+        answer = answers.get(f"thin:{cell['id']}") or {}
+        cell["not_run"] = answer.get("value") == "not_run"
+    view["path_overview"] = _xt_path_overview(paths, result)
+    view["questions"] = [] if sample else _xt_questions(prep, result, settings, view, answers)
     view["departments"] = sorted({d for d in prep.departments.values() if d}, key=str.lower)
     by_process = {}
     for (process, s), cell in result["cells"].items():
@@ -5475,6 +5539,179 @@ def _xt_policy_rules(text, prep=None):
             rule["owner"] = prep.departments.get(key)
         rule["unknown_departments"] = [d for d in rule["allowed"] if d.strip().lower() not in prep.departments]
     return rules
+
+
+XT_MODEL_VIEWS = ("standards", "config")
+
+
+def _xt_mview():
+    """Which half of the Cross Learning Model tab: the standards and
+    their evidence, or everything that configures them."""
+    value = request.args.get("mview")
+    return value if value in XT_MODEL_VIEWS else "standards"
+
+
+def _xt_path_recommendation(cell, path_target, share):
+    """What the overview shows for one path on one shift: the target the
+    replay recommends for it, and a few words saying what kind of change
+    it is. A process's target can be shared by several paths (two source
+    departments into Pack Multis); the recommendation is then split in
+    the same proportion as the current targets, and marked as shared."""
+    v = cell["verdict"]
+    if cell.get("not_run"):
+        return 0, "not run on this shift (your answer)"
+    if v in ("increase", "decrease"):
+        return round(cell["new_target"] * share), ("increase" if v == "increase" else "decrease")
+    if v == "switch" and cell.get("alternative"):
+        return round(cell["alternative"]["target"] * share), f"switch to {cell['alternative']['department']}"
+    if v == "home_only":
+        return 0, "remove: home team only" + (f", hire {cell['hire']}" if cell.get("hire") else "")
+    if v == "hire":
+        return path_target, f"keep, and hire {cell.get('hire') or '?'} veterans"
+    if v == "hold":
+        return path_target, f"hold for {cell.get('season') or 'the season'}"
+    if v == "fix_rate":
+        return path_target, "keep: fix the rate first"
+    if v == "no_data":
+        return path_target, "keep: no data to judge"
+    if cell.get("thin_from"):
+        return path_target, "keep: too few shifts"
+    return path_target, "keep"
+
+
+def _xt_path_overview(paths, result):
+    """The Cross-Training Standards tab's path overview — every approved
+    and internal path, trained now against target per shift — with the
+    replay's recommendation beside each, linking to its full evidence."""
+    by_cell = {}
+    for cell in result["cells"].values():
+        by_cell[cell["id"]] = cell
+    shares = defaultdict(list)
+    for path in paths:
+        shares[(_xt_process_target(path.get("process")), path["shift"])].append(path)
+    titles = {("standard", "ib"): "Cross-training to Inbound", ("standard", "ob"): "Cross-training to Outbound",
+              ("internal", "Inbound"): "Internal cross-training to Inbound",
+              ("internal", "Outbound"): "Internal cross-training to Outbound"}
+    groups = {}
+    for path in paths:
+        group_key = (path["kind"], path.get("group") if path["kind"] == "standard" else path.get("direction"))
+        group = groups.setdefault(group_key, {"title": titles.get(group_key, "Other paths"), "rows": {}})
+        row = group["rows"].setdefault((path["kind"], path["label"]), {
+            "label": path["label"], "process": path.get("process"),
+            "sources": path.get("source_departments") or [], "shifts": {}})
+        cell_id = f"{_xt_process_target(path.get('process'))}|{path['shift']}"
+        cell = by_cell.get(cell_id)
+        siblings = shares[(_xt_process_target(path.get("process")), path["shift"])]
+        entry = {"trained": path.get("trained"), "target": path.get("target"), "gap": path.get("gap"),
+                 "cell_id": cell["id"] if cell else None, "shared": len(siblings) > 1}
+        if cell:
+            total = cell["target"] or sum(p.get("target") or 0 for p in siblings)
+            share = (path.get("target") or 0) / total if total else 1 / len(siblings)
+            entry["rec_target"], entry["rec_label"] = _xt_path_recommendation(cell, path.get("target"), share)
+            if entry["rec_target"] == path.get("target") and cell["verdict"] in ("increase", "decrease", "switch"):
+                # The process's change falls on its other paths, not this one.
+                entry["rec_label"] = "unchanged here: the change falls on the other paths"
+            entry["verdict"] = cell["verdict"]
+            entry["changed"] = entry["rec_target"] != path.get("target")
+        group["rows"][(path["kind"], path["label"])] = row
+        row["shifts"][path["shift"]] = entry
+    order = [("standard", "ib"), ("standard", "ob"), ("internal", "Inbound"), ("internal", "Outbound")]
+    out = []
+    for key in order + [k for k in groups if k not in order]:
+        if key in groups:
+            out.append({"title": groups[key]["title"], "rows": list(groups[key]["rows"].values())})
+    return out
+
+
+def _xt_questions(prep, result, settings, view, answers):
+    """Questions whose answers would make the recommendations better —
+    the gaps the arithmetic can see but cannot close by itself. Each is
+    asked once; an answer is stored (Configuration → Questions), applied
+    where it can be (an owner, a lending order, a renamed policy, a
+    season) and handed to the language model as site context either way.
+    The order is by how much a question changes."""
+    questions = []
+    departments = sorted({d for d in prep.departments.values() if d}, key=str.lower)
+
+    def ask(qid, kind, text, why, options=None, free=False):
+        if qid in answers:
+            return
+        questions.append({"id": qid, "kind": kind, "text": text, "why": why,
+                          "options": options or [], "free": free})
+
+    cells = list(result["cells"].values())
+    for cell in cells:
+        if cell["verdict"] != "no_data" and not cell.get("owner"):
+            ask(f"owner:{cell['id'].split('|')[0]}", "owner",
+                f"Which department owns {cell['process']}?",
+                "Nothing in the data says, so everyone who works it counts as a cross-trainee and the replay "
+                "has no veterans to stand on.", [(d, d) for d in departments])
+    for rule in view.get("policy_rules") or []:
+        if rule.get("known") is False:
+            ask(f"policy:{rule['name'].strip().lower()}", "policy",
+                f"The staffing policy for “{rule['name']}” matches no process. What is it called in FCLM?",
+                "Until it matches, the policy does nothing.",
+                [(p, p) for p in view.get("policy_processes") or []] + [("__remove__", "Remove the policy")])
+    seen = set()
+    for cell in cells:
+        for c in cell.get("contention") or []:
+            key = f"{c['key']}|{cell['shift']}"
+            if key in seen or cell.get("shared_coverage") is None or cell["shared_coverage"] >= (cell.get("coverage") or 0):
+                continue
+            seen.add(key)
+            rivals = sorted({cell["process"], *c["with"]})
+            ask(f"priority:{key}", "priority",
+                f"When {c['department']} cannot spare enough people on {cell['shift']}s for "
+                f"{', '.join(rivals)}, which should get them first?",
+                f"On {c['days']} replayed shifts it was asked for more than it had. The replay shares the people "
+                "out evenly until you say otherwise.", [(r, r) for r in rivals])
+    for process in sorted({c["id"].split("|")[0] for c in cells}):
+        vet, vet_hours = prep.rate(process, "vet")
+        xt, xt_hours = prep.rate(process, "xt")
+        if vet and xt and xt_hours >= 40 and xt < vet * 0.8:
+            name = prep.process_names.get(process, process)
+            ask(f"rate:{process}", "rate",
+                f"Cross-trainees on {name} work at {xt:g} an hour against veterans' {vet:g} "
+                f"({round((1 - xt / vet) * 100)}% lower). What explains it?",
+                "The replay plans with these rates as they are. If the gap is people still learning, it closes "
+                "with time; if it is the work they are given, it will not.",
+                [("learning", "Many are new, still learning"), ("station", "They get different stations or work"),
+                 ("mapping", "Their hours are mapped wrong in FCLM"), ("unknown", "No known reason")], free=True)
+    for cell in cells:
+        if result.get("basis") == "history" and (cell["verdict"] == "no_data" or cell.get("thin_from")):
+            ask(f"thin:{cell['id']}", "thin",
+                f"{cell['process']} on {cell['shift']}s has {cell.get('days') or 0} shifts with volume in the "
+                f"window. Does it normally run on this shift?",
+                "Too few shifts to judge, so its target is kept as it is.",
+                [("rare", "Yes, but rarely — keep the target"), ("not_run", "No — it does not run on this shift"),
+                 ("missing", "Yes — the data is missing")])
+    ask("season:other", "season",
+        "Besides " + (", ".join(x["name"] for x in settings.get("seasons") or []) or "the seasons set") +
+        ", is there a period when demand changes a lot (Prime Day, Black Friday, a sale)?",
+        "A season is judged on its own days, and cross-training pools are held before a protected one.",
+        [("none", "No")], free=True)
+    return questions
+
+
+def _xt_site_answers(view):
+    """The managers' answers to the model's questions, as context for the
+    language model: what they were asked and what they said."""
+    return [{"question": a.get("question"), "answer": a.get("value"), "note": a.get("note"),
+             "on": (a.get("at") or "")[:10]} for a in (view.get("answers") or {}).values()]
+
+
+def _xt_outcomes(cell):
+    """The per-shift findings in figures, for the language model."""
+    d = cell.get("diagnosis")
+    if not d or not d["n"]:
+        return None
+    return {"shifts": d["n"], "met": d["met"], "missed": d["missed"], "missed_by_cause": d["causes"],
+            "low_rate_drivers": d["drivers"], "veteran_rate_usual": d["vet_norm"],
+            "cross_trainee_rate_usual": d["xt_norm"],
+            "people_short_shifts_fixed_by_recommendation": d.get("fixable_by_recommendation"),
+            "shared_spare": cell.get("contention"), "coverage_when_spare_is_shared": cell.get("shared_coverage"),
+            "kept_for_too_few_shifts": cell.get("thin_from"),
+            "increase_withheld_for_rate": cell.get("rate_from")}
 
 
 def _xt_learning_empty():
@@ -5610,8 +5847,12 @@ were in, plus the cross-trainees the standard would provide (limited to what the
 department could spare after its own volume), would have met plan. Coverage is the share of \
 replayed shifts that met plan; the bar is given.
 
-Managers' feedback, the site notes, the lending rules and the track record of recommendations \
-already applied are part of the evidence. Use them: if a manager disagreed before for a reason \
+Managers' feedback, the site notes, their answers to the model's questions ("site_answers"), the \
+lending rules and the track record of recommendations already applied are part of the evidence. \
+"shift_outcomes" says how many replayed shifts met plan and, of those that did not, how many were \
+short of people and how many had the hours but too low a rate, and whose rate (veterans or \
+cross-trainees) drove it. Where misses were mostly rate, say that more cross-trainees would not \
+fix them. Use them: if a manager disagreed before for a reason \
 that still applies, say so; if the evidence now contradicts an earlier decision, say that plainly \
 and why; if applied recommendations for a process covered less than predicted, say the bar has \
 been raised for it. Feedback is context to reason with, not an instruction to change a figure.
@@ -5662,6 +5903,7 @@ def xt_standards_explain():
                                       "weekdays": [learning["weekdays"][w] for w in r["weekdays"]],
                                       "reason": r.get("reason")} for r in learning.get("rules", [])],
                    "basis": view["result"]["basis"],
+                   "site_answers": _xt_site_answers(view),
                    "scenario": {"name": sc["name"], "start": sc["start"], "weeks": sc["weeks"],
                                 "volume_pct": round((sc.get("multiplier") or 1) * 100)} if sc else None,
                    "changes": [{
@@ -5679,6 +5921,7 @@ def xt_standards_explain():
                                   "reason": f.get("reason"), "reason_kind": f.get("reason_kind")}
                                  for f in c.get("feedback") or []],
             "track_record": record.get(c["process"].strip().lower(), [])[:6],
+            "shift_outcomes": _xt_outcomes(c),
             "evidence": c["evidence"]} for c in changes]}
         answer, status = bedrock_client.ask_json(CLM_LLM_SYSTEM_STANDARDS, payload, max_tokens=6000)
         if answer is None:
@@ -5724,7 +5967,13 @@ beyond what the coverage curve shows is useful.
 only: the answer is "remove" (and a hire figure if the home team is short), never a target from \
 another department. Never name a department that is not in that standard's sources or options.
 - Feedback and track record are evidence: a manager's reason that still applies should change \
-your answer; applied recommendations that under-delivered mean be more cautious there.
+your answer; applied recommendations that under-delivered mean be more cautious there. The \
+managers' answers to the model's questions ("site_answers") are facts about the site.
+- Why shifts missed ("shift_outcomes"): shifts short of people are what a bigger pool fixes; shifts \
+that had the hours but too low a rate are not, and adding cross-trainees who run under plan makes \
+them worse. When the misses are mostly rate, prefer keeping the target and say what drove the rate. \
+Where a source department's spare is shared with other standards ("shared_spare"), the coverage \
+when it is shared out is the realistic one.
 
 Actions: keep, increase, decrease, switch (to one other department, named in "source"), hire \
 (veterans into the home department; give "hire"), hold (keep the current target through a season \
@@ -5792,6 +6041,7 @@ def xt_standards_predict():
             "scenario": {"name": sc["name"], "start": sc["start"], "weeks": sc["weeks"],
                          "volume_pct": round((sc.get("multiplier") or 1) * 100)} if sc else None,
             "site_notes": learning.get("notes") or None,
+            "site_answers": _xt_site_answers(view),
             "lending_rules": [{"department": r["department"], "shift": r.get("shift") or "all",
                                "weekdays": [learning["weekdays"][w] for w in r["weekdays"]],
                                "reason": r.get("reason")} for r in learning.get("rules", [])],
@@ -5824,6 +6074,7 @@ def xt_standards_predict():
                                       "verdict_then": x.get("verdict"), "reason": x.get("reason"),
                                       "reason_kind": x.get("reason_kind")} for x in c.get("feedback") or []],
                 "track_record": record.get(c["process"].strip().lower(), [])[:6],
+                "shift_outcomes": _xt_outcomes(c),
             })
         payload = {"context": context, "standards": items}
         answer, status = bedrock_client.ask_json(CLM_LLM_SYSTEM_PREDICT, payload, max_tokens=8000)
@@ -5937,6 +6188,109 @@ def xt_policies_save():
         return back
     flash("Nothing to change.", "warning")
     return back
+
+
+@application.route("/ld-management/cross-training/model/answer", methods=["POST"])
+def xt_answer_save():
+    """A manager's answer to one of the model's questions, or forgetting
+    one. Answers that can be applied are: an owner, a lending order, a
+    renamed or removed policy, a season. All are kept as site context for
+    the language model."""
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if not _can_manage_xt_definitions(login_id, _effective_role()):
+        return _deny("Only admins, trainers, learning managers, and Senior Operations Managers can answer these.")
+    back = redirect(url_for("cross_training", tab="model", mview="config") + "#xs-questions")
+    qid = (request.form.get("qid") or "").strip()[:200]
+    kind, _, subject = qid.partition(":")
+    if kind not in ("owner", "policy", "priority", "rate", "thin", "season") or not subject:
+        flash("That question is no longer asked.", "warning")
+        return back
+    answers = _json_setting("xt_answers")
+    if request.form.get("action") == "forget":
+        gone = answers.pop(qid, None)
+        db.set_app_setting("xt_answers", json.dumps(answers), updated_by=login_id)
+        # Undo what the answer set, where it set something of its own.
+        if gone and kind == "owner":
+            owners = _json_setting("xt_process_owners")
+            owners.pop(gone.get("process") or subject, None)
+            db.set_app_setting("xt_process_owners", json.dumps(owners), updated_by=login_id)
+        if gone and kind == "priority":
+            order = _json_setting("xt_lend_priority")
+            order.pop(subject, None)
+            db.set_app_setting("xt_lend_priority", json.dumps(order), updated_by=login_id)
+        _XT_PREP_CACHE.clear()
+        flash("Answer forgotten; the question will be asked again if it still applies.", "success")
+        return back
+    value = (request.form.get("value") or "").strip()[:200]
+    note = (request.form.get("note") or "").strip()[:1000]
+    question = (request.form.get("question") or "").strip()[:400]
+    if not value and not note:
+        flash("Choose an answer or write one.", "warning")
+        return back
+    record = {"value": value, "note": note or None, "question": question, "by": login_id, "at": db._now()}
+    if kind == "owner":
+        owners = _json_setting("xt_process_owners")
+        process = (request.form.get("process") or subject).strip()[:120]
+        owners[process] = value
+        record["process"] = process
+        db.set_app_setting("xt_process_owners", json.dumps(owners), updated_by=login_id)
+    elif kind == "priority":
+        order = _json_setting("xt_lend_priority")
+        order[subject] = [value.strip().lower()]
+        db.set_app_setting("xt_lend_priority", json.dumps(order), updated_by=login_id)
+    elif kind == "policy":
+        text = db.get_app_setting("xt_staffing_policies")
+        text = xt_planning.DEFAULT_POLICIES if text is None else text
+        lines = []
+        for rule in xt_planning.policy_rules(text):
+            if rule["kind"] and rule["name"].strip().lower() == subject:
+                if value == "__remove__":
+                    continue
+                lines.append(xt_planning.format_policy(rule["kind"], value, rule["allowed"]))
+            else:
+                lines.append(rule["raw"])
+        db.set_app_setting("xt_staffing_policies", "\n".join(lines), updated_by=login_id)
+    elif kind == "season" and value != "none":
+        line = note or value
+        seasons, bad = xt_planning.parse_seasons(line)
+        if bad or not seasons:
+            flash("Write the season as 'Prime Day = 07-08 to 07-12' (add 'protect' to hold pools before it).", "warning")
+            return back
+        current = db.get_app_setting("xt_seasons")
+        current = xt_planning.DEFAULT_SEASONS if current is None else current
+        db.set_app_setting("xt_seasons", (current + "\n" + line).strip(), updated_by=login_id)
+    answers[qid] = record
+    db.set_app_setting("xt_answers", json.dumps(answers), updated_by=login_id)
+    _XT_PREP_CACHE.clear()
+    flash("Thanks — answer saved and in use.", "success")
+    return back
+
+
+@application.route("/ld-management/cross-training/model/standard")
+def xt_standard_detail():
+    """One standard's full argument: the verdict and every line of
+    evidence, the coverage curve, every replayed shift with why it met
+    plan or did not, the rate drivers, the alternatives, and the context
+    (policy, season, training, lending, shared spare) it was judged in."""
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if not _can_manage_xt_definitions(login_id, _effective_role()):
+        return _deny("The Cross Learning Model is for admins, trainers, learning managers and Senior Operations Managers.")
+    view = build_standards_view(request.args.get("scenario") or "general")
+    cell_id = request.args.get("cell") or ""
+    cell = next((c for c in (view["result"] or {}).get("cells", {}).values() if c["id"] == cell_id), None) \
+        if view.get("result") else None
+    if cell is None:
+        flash("That standard is not in the current evaluation (filters, window or data may have changed).", "warning")
+        return redirect(url_for("cross_training", tab="model"))
+    cell.setdefault("headline", _xt_change_headline(cell))
+    paths = [p for p in _xt_paths_with_sources(request.args.get("scenario") or "general")
+             if f"{_xt_process_target(p.get('process'))}|{p['shift']}" == cell_id]
+    return render_template("xt_standard_detail.html", v=view, c=cell, paths=paths, shifts=db.SHIFTS,
+                           can_manage_xt=True, scenario=request.args.get("scenario") or "general")
 
 
 @application.route("/ld-management/cross-training/model/scenario", methods=["POST"])
@@ -6095,6 +6449,7 @@ def xt_eval_config_save():
                                   ("absence_pct", "xt_eval_absence_pct", 0, 60),
                                   ("window_weeks", "xt_eval_window_weeks", 2, 52),
                                   ("protect_weeks", "xt_protect_weeks", 0, 26),
+                                  ("min_shifts", "xt_min_shifts", 1, 60),
                                   ("default_train_hours", "xt_default_train_hours", 1, 400)):
         raw = (request.form.get(field) or "").strip()
         if not raw:

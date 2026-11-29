@@ -1,0 +1,222 @@
+{% extends "base.html" %}
+{% import "_charts.html" as viz %}
+{#- One standard's full argument, opened from the blue recommended target
+    on the Cross Learning Model. Everything a senior would need to argue
+    with it: the verdict and every computed reason, the coverage curve
+    the target was read off, every replayed shift with why it met plan or
+    did not (people or rate, and whose rate), the alternatives, and the
+    context it was judged under. The AI's wording and its own prediction
+    load into their slots after the page, beside the computed figures. -#}
+{% block title %}{{ c.process }} · {{ c.shift | capitalize }} — Cross Learning Model{% endblock %}
+{% block content %}
+{% set bar_pct = (c.bar * 100) | round | int if c.bar else 95 %}
+{% set d = c.diagnosis %}
+{% set rec_target = c.new_target if c.verdict in ('increase', 'decrease', 'switch') and c.new_target is not none
+                    else (0 if c.verdict == 'home_only' or c.not_run else c.target) %}
+{% set rec_cov = c.alternative.coverage if c.verdict == 'switch' and c.alternative
+                 else (c.best_coverage if c.verdict in ('increase', 'decrease') else c.coverage) %}
+<p class="xm-crumb"><a href="{{ url_for('cross_training', tab='model', basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}#xs-overview">Cross Learning Model</a>
+  / {{ c.process }} · {{ shifts.get(c.shift, c.shift) }}</p>
+<h1 class="page-title">{{ c.process }} · {{ shifts.get(c.shift, c.shift) }}</h1>
+<p class="page-sub">Owned by {{ c.owner or 'no department (see Configuration → Questions)' }}.
+  {% if paths %}Paths: {% for p in paths %}{{ p.label }}{{ ', ' if not loop.last }}{% endfor %}.{% endif %}
+  Sources: {{ c.sources | join(' + ') or 'none' }}.
+  {% if v.result.basis == 'scenario' %}Judged on the scenario {{ v.scenario.name if v.scenario else '' }}, {{ v.result.window[0] }} to {{ v.result.window[1] }}.
+  {% else %}Judged on {{ c.days }} replayed {{ c.shift }} shifts, {{ v.result.window[0] }} to {{ v.result.window[1] }}.{% endif %}
+  {% if v.sample %}<strong>Sample data — invented people.</strong>{% endif %}</p>
+
+<section class="xs-card xd-verdict">
+  <div class="xd-numbers">
+    <div><span>Trained now</span><b>{{ paths | sum(attribute='trained') if paths else (c.trained_now if c.trained_now is not none else '—') }}</b></div>
+    <div><span>Current target</span><b>{{ c.target }}</b></div>
+    <div><span>Recommended</span><b class="xs-rec">{{ rec_target }}</b></div>
+    <div><span>Coverage now</span><b>{{ (c.coverage * 100) | round | int ~ '%' if c.coverage is not none else '—' }}</b></div>
+    <div><span>At recommended</span><b>{{ (rec_cov * 100) | round | int ~ '%' if rec_cov is not none else '—' }}</b></div>
+    <div><span>Training</span><b>{{ '%g' % (c.training_hours or 0) }} h</b><em>{{ c.new_trainees or 0 }} people</em></div>
+  </div>
+  <h2 class="xd-head xs-{{ c.verdict }}">{{ c.headline }}</h2>
+  <h3 class="xd-sub">The argument</h3>
+  <ol class="xd-evidence">
+    {% for line in c.evidence %}<li>{{ line }}</li>{% endfor %}
+  </ol>
+  {% if v.llm_enabled %}
+  <div class="xs-why-text" data-llm-slot="why:{{ c.id }}"></div>
+  <div data-llm-slot="aiwhy:{{ c.id }}"></div>
+  {% endif %}
+</section>
+
+{% if c.curve %}
+{% set top = (c.curve | map(attribute=0) | max) or 1 %}
+<section class="xs-card xd-section">
+  <h3 class="xd-sub">How coverage rises with the target</h3>
+  <p class="xs-sub">Share of replayed shifts that would have met plan at each target, with the people the source
+    departments could spare that day. The bar is {{ bar_pct }}%.</p>
+  <figure class="viz-card xd-curve">
+    <div class="viz-plot" data-viz-crosshair>
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" class="viz-svg" style="height:200px" role="img"
+           aria-label="Coverage at each target, from 0 to {{ top }}" focusable="false">
+        {% for frac in [0, 0.5, 1] %}<line x1="0" y1="{{ frac * 100 }}" x2="100" y2="{{ frac * 100 }}" class="viz-grid" vector-effect="non-scaling-stroke"/>{% endfor %}
+        <line x1="0" y1="{{ 100 - bar_pct }}" x2="100" y2="{{ 100 - bar_pct }}" class="xd-bar" vector-effect="non-scaling-stroke"/>
+        <line x1="{{ c.target / top * 100 }}" y1="0" x2="{{ c.target / top * 100 }}" y2="100" class="xd-mark-now" vector-effect="non-scaling-stroke"/>
+        {% if rec_target != c.target and c.verdict in ('increase', 'decrease') %}
+        <line x1="{{ rec_target / top * 100 }}" y1="0" x2="{{ rec_target / top * 100 }}" y2="100" class="xd-mark-rec" vector-effect="non-scaling-stroke"/>
+        {% endif %}
+        <polyline points="{% for t, cov in c.curve %}{{ '%.2f,%.2f' % (t / top * 100, 100 - cov * 100) }} {% endfor %}" class="viz-line" vector-effect="non-scaling-stroke"/>
+      </svg>
+      <div class="viz-dots">
+        {% for t, cov in c.curve %}
+        <span class="viz-dot" style="left:{{ t / top * 100 }}%; top:{{ 100 - cov * 100 }}%" data-label="Target {{ t }}"
+              data-value="{{ (cov * 100) | round | int }}%" title="Target {{ t }}: {{ (cov * 100) | round | int }}%"></span>
+        {% endfor %}
+      </div>
+      <div class="viz-tip" hidden></div>
+    </div>
+    <div class="viz-xaxis"><span>0</span><span>Target {{ top }}</span></div>
+    <figcaption class="xd-legend"><span class="xd-key-now">current {{ c.target }}</span>
+      {% if rec_target != c.target and c.verdict in ('increase', 'decrease') %}<span class="xd-key-rec">recommended {{ rec_target }}</span>{% endif %}
+      <span class="xd-key-bar">bar {{ bar_pct }}%</span></figcaption>
+  </figure>
+</section>
+{% endif %}
+
+{% if d and d.n %}
+<section class="xs-card xd-section" id="why-met">
+  <h3 class="xd-sub">Why shifts met plan, or did not</h3>
+  <div class="xd-tally">
+    <div><b>{{ d.met }}</b><span>met plan</span></div>
+    <div><b>{{ d.causes.get('people', 0) }}</b><span>missed: too few hours (people)</span></div>
+    <div><b>{{ d.causes.get('rate', 0) }}</b><span>missed: hours there, rate too low</span></div>
+    <div><b>{{ d.causes.get('both', 0) }}</b><span>missed: short of both</span></div>
+    {% if d.causes.get('unclear') %}<div><b>{{ d.causes.unclear }}</b><span>missed: no plan to measure against</span></div>{% endif %}
+  </div>
+  <p class="xs-sub">A shift's shortfall is split exactly: the hours it did not have, at plan rate, against the hours it
+    had, worked under plan rate. Three quarters or more of one is the cause; otherwise it was both.
+    More cross-trainees fix the first; they do not fix the second, and at a rate under plan they can make it worse.</p>
+  {% if d.drivers %}
+  <h4 class="xd-h4">Who the low rate came from</h4>
+  <ul class="xd-drivers">
+    {% for x in d.drivers %}<li><strong>{{ x.driver | capitalize }}</strong>, {{ x.detail }}: {{ x.n }} shift{{ 's' if x.n != 1 }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  <p class="xs-sub">Usual rates over the window: veterans {{ d.vet_norm if d.vet_norm is not none else '—' }} an hour,
+    cross-trainees {{ d.xt_norm if d.xt_norm is not none else '—' }} an hour{% if c.assumed_rates %}
+    (no history for {{ c.assumed_rates | join(', ') }}, so the cross-trainee average is assumed){% endif %}.</p>
+</section>
+
+<section class="xs-card xd-section" id="shifts">
+  <h3 class="xd-sub">Every replayed shift</h3>
+  <p class="xs-sub">What happened, and what the replay says the standard would have done. “Lent” is the people the
+    standard's sources could have given that day: its target times the share of each department that was in,
+    never more than it had spare after its own work.</p>
+  <div class="dash-table-scroll">
+    <table class="xm-table xd-table">
+      <thead><tr>
+        <th scope="col">Day</th><th scope="col" class="num">Plan units</th><th scope="col" class="num">Done</th>
+        <th scope="col" class="num">Hours / needed</th><th scope="col" class="num">Rate / plan</th>
+        <th scope="col" class="num">Veterans h · rate</th><th scope="col" class="num">Cross-trainees h · rate</th>
+        <th scope="col">Outcome</th><th scope="col">Lent (spare)</th>
+        <th scope="col">At {{ c.target }}</th>{% if c.verdict in ('increase', 'decrease') %}<th scope="col">At {{ rec_target }}</th>{% endif %}
+      </tr></thead>
+      <tbody>
+        {% for r in d.rows %}
+        <tr class="{{ 'is-missed' if not r.met }}">
+          <th scope="row">{{ r.weekday }} {{ r.day }}</th>
+          <td class="num">{{ '{:,}'.format(r.plan_units | int) if r.plan_units else '—' }}</td>
+          <td class="num">{{ '{:,}'.format(r.units | int) }}</td>
+          <td class="num">{{ r.hours }}{% if r.needed_hours %} / {{ r.needed_hours }}{% endif %}</td>
+          <td class="num">{{ r.rate or '—' }}{% if r.plan_rate %} / {{ r.plan_rate }}{% endif %}</td>
+          <td class="num">{{ r.vet_hours }} · {{ r.vet_rate or '—' }}</td>
+          <td class="num">{{ r.xt_hours }} · {{ r.xt_rate or '—' }}</td>
+          <td>{% if r.met %}Met{% else %}<strong>Missed</strong>:
+            {{ {'people': 'too few hours', 'rate': 'rate too low', 'both': 'short of both', 'unclear': 'no plan to measure'}[r.cause] }}
+            {% if r.people_short %} (~{{ r.people_short }} people){% endif %}
+            {% if r.driver %}<span class="xm-dim">— {{ r.driver }}, {{ r.driver_detail }}</span>{% endif %}{% endif %}</td>
+          <td>{% for dept, n in r.lend.items() %}{{ dept }} {{ n }} ({{ r.spare[dept] }}){{ '; ' if not loop.last }}{% endfor %}</td>
+          <td>{{ '✓' if r.covered_now else '✗' }}</td>
+          {% if c.verdict in ('increase', 'decrease') %}<td>{{ '✓' if r.covered_recommended else '✗' }}</td>{% endif %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% elif v.result.basis == 'scenario' %}
+<section class="xs-card xd-section"><p class="xs-sub">These are future days in a scenario: there is no “why it
+  was met” to give, only whether the replay covers them, which the coverage above shows.</p></section>
+{% elif c.verdict == 'no_data' %}
+<section class="xs-card xd-section"><p class="xs-sub">No shift in the window had volume for {{ c.process }} on
+  {{ c.shift }}s ({{ c.why_missing }}), so there is nothing to replay and the target is kept as it is.</p></section>
+{% endif %}
+
+{% if c.options %}
+<section class="xs-card xd-section">
+  <h3 class="xd-sub">The alternatives</h3>
+  <p class="xs-sub">Every other department allowed to staff {{ c.process }} on this shift, replayed alone. A switch is
+    proposed only when it trains fewer people, or as many for a clearly smaller target.</p>
+  <div class="dash-table-scroll">
+    <table class="xm-table">
+      <thead><tr><th scope="col">Department</th><th scope="col" class="num">People on shift</th><th scope="col" class="num">Trained now</th>
+        <th scope="col" class="num">Smallest target at {{ bar_pct }}%</th><th scope="col" class="num">Coverage</th>
+        <th scope="col" class="num">Could lend on</th><th scope="col" class="num">To train</th></tr></thead>
+      <tbody>
+        {% for o in c.options %}
+        <tr><th scope="row">{{ o.department }}</th><td class="num">{{ o.people }}</td><td class="num">{{ o.trained_now }}</td>
+          <td class="num">{{ o.target if o.target is not none else 'never' }}</td>
+          <td class="num">{{ (o.coverage * 100) | round | int ~ '%' if o.coverage is not none else '—' }}</td>
+          <td class="num">{{ o.lend_days }} of {{ c.days }}</td>
+          <td class="num">{{ o.new_trainees if o.new_trainees is not none else '—' }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="xs-card xd-section">
+  <h3 class="xd-sub">What it was judged under</h3>
+  <ul class="xd-context">
+    <li><strong>Staffing policy:</strong> {% if c.policy is none %}none — anyone trained may staff it{% elif c.home_only %}home team only{% else %}{{ c.policy | join(', ') }}{% endif %}{% if c.disallowed %}; {{ c.disallowed | join(', ') }} not allowed{% endif %}.</li>
+    <li><strong>Season:</strong> {{ c.season_note or 'no season set apart' }}{% if c.season %}; {{ c.season }} on or near, so cuts are held{% endif %}.</li>
+    <li><strong>Training:</strong> {{ '%g' % (c.train_hours or 0) }} hours a person{% if c.hourly_cost %}, {{ '%g' % c.hourly_cost }} an hour{% endif %}; {{ c.trained_now }} trained now in the sources.</li>
+    <li><strong>Bar:</strong> {{ bar_pct }}%{% if c.calibration %}, raised {{ (c.calibration * 100) | round(1) }} points because applied recommendations here under-delivered{% endif %}.</li>
+    <li><strong>Evidence needed to move a target:</strong> {{ c.min_shifts or v.settings.min_shifts }} shifts; this one has {{ c.days }}.</li>
+    {% for dept, wd in c.rules %}<li><strong>Lending rule:</strong> {{ dept }} does not lend on {{ ['Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'][wd] }}.</li>{% endfor %}
+    {% for x in c.contention or [] %}<li><strong>Shared spare:</strong> on {{ x.days }} shifts {{ x.department }} was also asked by {{ x.with | join(', ') }}{% if c.shared_coverage is not none %}; shared out, the current target covers {{ (c.shared_coverage * 100) | round | int }}%{% endif %}.</li>{% endfor %}
+    {% if c.not_run %}<li><strong>Your answer:</strong> it does not run on this shift.</li>{% endif %}
+  </ul>
+</section>
+
+{% if c.feedback or not v.sample %}
+<section class="xs-card xd-section">
+  <h3 class="xd-sub">Your call</h3>
+  {% for fb in c.feedback %}
+  <p class="xs-fb-past">{{ {'agree': 'Agreed', 'disagree': 'Disagreed', 'applied': 'Applied'}[fb.decision] }}
+    {{ (fb.created_at or '')[:10] }}{% if fb.created_by %} by {{ fb.created_by }}{% endif %}{% if fb.reason %}: “{{ fb.reason }}”{% endif %}</p>
+  {% endfor %}
+  {% include "_xt_feedback_form.html" %}
+</section>
+{% endif %}
+
+{{ viz.crosshair_script() }}
+{% if v.llm_enabled %}
+<script>
+(function () {
+  var base = {scenario: {{ scenario | tojson }}, weeks: {{ v.weeks | tojson }}, basis: {{ v.basis | tojson }},
+              sample: {{ ('1' if v.sample else '') | tojson }}};
+  var qs = Object.keys(base).map(function (k) { return k + '=' + encodeURIComponent(base[k]); }).join('&');
+  [{{ url_for('xt_standards_explain') | tojson }}, {{ url_for('xt_standards_predict') | tojson }}].forEach(function (url) {
+    fetch(url + '?' + qs, {credentials: 'same-origin'})
+      .then(function (r) { return r.ok ? r.json() : {slots: {}}; })
+      .catch(function () { return {slots: {}}; })
+      .then(function (data) {
+        ['why:', 'aiwhy:'].forEach(function (prefix) {
+          var html = (data.slots || {})[prefix + {{ c.id | tojson }}];
+          var slot = document.querySelector('[data-llm-slot="' + prefix + {{ c.id | tojson }}.replace(/"/g, '') + '"]');
+          if (html && slot) { slot.innerHTML = html; }
+        });
+      });
+  });
+})();
+</script>
+{% endif %}
+{% endblock %}

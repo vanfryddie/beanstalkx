@@ -5044,7 +5044,11 @@ html[data-theme="dark"], :root:not([data-theme="light"]) {
 .xs-hold .xs-cell-line, strong.xs-hold { color: inherit; font-weight: 600; }
 .xs-home_only { box-shadow: inset 0 0 0 1.5px var(--viz-series-1); }
 .xs-home_only .xs-cell-line, strong.xs-home_only { color: var(--viz-series-1); font-weight: 600; }
-strong.xs-hold, strong.xs-home_only { box-shadow: none; }
+/* Fix the rate first: a judgement that the answer is not headcount.
+   Neutral, like hold, because it is not a measurement above or below a line. */
+.xs-fix_rate { box-shadow: inset 0 0 0 1px var(--text-lo); }
+.xs-fix_rate .xs-cell-line, strong.xs-fix_rate { color: inherit; font-weight: 600; }
+strong.xs-hold, strong.xs-home_only, strong.xs-fix_rate { box-shadow: none; }
 .xs-cell-ai:empty { display: none; }
 .xs-ai { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--text-lo); }
 .xs-ai.is-differ { color: var(--viz-series-1); font-weight: 600; }
@@ -5193,3 +5197,87 @@ strong.xs-increase, strong.xs-switch, strong.xs-decrease, strong.xs-hire { backg
 .xs-policy-depts input[type=text] { width: 22ch; }
 .xs-policies .xs-config input[name=name] { width: 22ch; max-width: 100%; }
 .xp-note { margin: 0; font-size: 12px; color: var(--text-lo); }
+
+/* Cross Learning Model: sub-tabs, the context line, the path overview
+   and a standard's evidence page. The recommended target is the one
+   blue link on the overview (categorical slot 1, not a status colour):
+   it is what a manager clicks to see the argument. */
+.xs-subtabs { display: flex; gap: 4px; margin: 0 0 14px; border-bottom: 1px solid var(--line); }
+.xs-subtabs a { padding: 8px 12px; font-size: 13.5px; font-weight: 600; color: var(--text-lo); text-decoration: none;
+  border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.xs-subtabs a.active { color: inherit; border-bottom-color: var(--viz-series-1); }
+.xs-count { display: inline-block; min-width: 18px; padding: 0 6px; border-radius: 999px; font-size: 11px; line-height: 18px;
+  text-align: center; background: var(--viz-series-1); color: #fff; }
+.xs-context { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 12px; font-size: 12.5px; color: var(--text-lo); }
+.xs-context a { font-weight: 600; }
+.xs-ov { margin-bottom: 14px; }
+.xs-ov-group { margin: 14px 0 6px; font-size: 13px; font-weight: 600; color: var(--text-lo); }
+.xs-ov-list { display: flex; flex-direction: column; gap: 8px; }
+.xs-ov-row { display: grid; grid-template-columns: minmax(160px, 1fr) 3fr; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+.xs-ov-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.xs-ov-shifts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.xs-ov-shift { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 10px; background: rgba(127,138,153,.07); min-width: 0; }
+.xs-ov-sh { font-size: 11px; font-weight: 600; color: var(--text-lo); text-transform: uppercase; letter-spacing: .04em; }
+.xs-ov-now { font-size: 12.5px; }
+.xs-ov-why { font-size: 11.5px; color: var(--text-lo); }
+.xs-rec, .xs-rec-key { color: var(--viz-series-1); font-weight: 700; }
+a.xs-rec { font-size: 22px; line-height: 1.1; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; width: max-content; }
+a.xs-rec:hover { text-decoration-thickness: 2px; }
+a.xs-rec:not(.is-changed) { font-weight: 600; }
+@media (max-width: 760px) {
+  .xs-ov-row { grid-template-columns: 1fr; }
+}
+@media (max-width: 430px) {
+  .xs-ov-shifts { grid-template-columns: 1fr; }
+}
+.xs-full { display: inline-block; margin: 4px 0; font-size: 12.5px; font-weight: 600; }
+.xs-questions .xs-q-list { margin: 8px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 12px; }
+.xs-q-text { margin: 0; }
+.xs-q-why { margin: 2px 0 6px; font-size: 12.5px; color: var(--text-lo); }
+.xs-q-answer { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.xs-q-answer select, .xs-q-note input { max-width: 100%; }
+.xs-q-note { flex: 1 1 220px; }
+.xs-q-note input { width: 100%; }
+.xs-q-done { margin-top: 10px; font-size: 12.5px; }
+.xs-q-done ul { padding-left: 18px; }
+.xs-inline { display: inline; }
+.xs-applied { margin: 6px 0; padding-left: 18px; font-size: 13px; }
+.xs-config + .xs-card, #xs-config, #xs-policies, #xs-answers-applied, .xs-questions { margin-bottom: 14px; }
+.xd-verdict { margin-bottom: 14px; }
+.xd-numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.xd-numbers div { display: flex; flex-direction: column; gap: 2px; }
+.xd-numbers span { font-size: 11.5px; color: var(--text-lo); }
+.xd-numbers b { font-size: 24px; font-weight: 700; }
+.xd-numbers em { font-size: 11.5px; font-style: normal; color: var(--text-lo); }
+.xd-head { margin: 6px 0 10px; font-size: 18px; }
+.xd-sub { margin: 10px 0 6px; font-size: 16px; font-weight: 700; }
+.xd-h4 { margin: 10px 0 4px; font-size: 13px; }
+.xd-evidence { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; }
+.xd-section { margin-bottom: 14px; }
+.xd-tally { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 6px 0 10px; }
+.xd-tally div { display: flex; flex-direction: column; padding: 8px 10px; border-radius: 10px; background: rgba(127,138,153,.07); }
+.xd-tally b { font-size: 22px; }
+.xd-tally span { font-size: 12px; color: var(--text-lo); }
+.xd-drivers, .xd-context { margin: 4px 0; padding-left: 18px; font-size: 13px; display: flex; flex-direction: column; gap: 3px; }
+.xd-table td, .xd-table th { white-space: nowrap; font-size: 12.5px; }
+.xd-table tr.is-missed th, .xd-table tr.is-missed td { background: rgba(127,138,153,.07); }
+.xd-curve .xd-bar { stroke: var(--text-lo); stroke-dasharray: 4 3; stroke-width: 1; }
+.xd-curve .xd-mark-now { stroke: var(--text-lo); stroke-width: 1; }
+.xd-curve .xd-mark-rec { stroke: var(--viz-series-1); stroke-width: 2; stroke-dasharray: 2 2; }
+.xd-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--text-lo); margin-top: 6px; }
+.xd-key-rec { color: var(--viz-series-1); font-weight: 600; }
+
+/* Insights: veteran and cross-trainee rates per process. Two series, so
+   the two categorical slots; one bar per series, both on one scale. */
+.xi-rate-legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-lo); margin: 0 0 6px; }
+.xi-rate-legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.xi-key-vet::before { background: var(--viz-series-1); }
+.xi-key-xt::before { background: var(--viz-series-2); }
+.xi-rates em { font-style: normal; font-size: 11px; }
+.xi-rate-bars { min-width: 120px; width: 22%; }
+.xi-rate-bars span { display: block; height: 6px; border-radius: 3px; margin: 2px 0; min-width: 1px; }
+.xi-bar-vet { background: var(--viz-series-1); }
+.xi-bar-xt { background: var(--viz-series-2); }
+.xi-rate-more { font-weight: 400; font-size: 12px; }
+.xi-rate-more summary { cursor: pointer; color: var(--text-lo); }
+.xi-rate-more ul { margin: 4px 0; padding-left: 16px; }

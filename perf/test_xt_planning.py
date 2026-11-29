@@ -29,7 +29,8 @@ HISTORY = [(date(2026, 11, 20) + timedelta(days=i)).isoformat() for i in range(1
 FUTURE = "2026-12-02"
 
 
-def world(pick_n=10, pick_need=5, ship_n=0, ship_need=0, xt_on_pack=2, vets=5, central_days=(), stranger=False):
+def world(pick_n=10, pick_need=5, ship_n=0, ship_need=0, xt_on_pack=2, vets=5, central_days=(), stranger=False,
+          vet_units=1000, xt_units=800):
     """The paper site. `pick_need` is how many of Pick's people its own
     work needs, so Pick can spare pick_n - pick_need."""
     hours, roster, cal, pday, aday = [], [], [], [], []
@@ -51,12 +52,12 @@ def world(pick_n=10, pick_need=5, ship_n=0, ship_need=0, xt_on_pack=2, vets=5, c
     for d in HISTORY:
         for i in range(vets):
             aday.append({"work_date": d, "shift": "early", "employee_login": f"vet{i}", "process": "Pack",
-                         "units": 1000, "hours": 10})
+                         "units": vet_units, "hours": 10})
         for i in range(pick_n):
             on_pack = i < xt_on_pack
             aday.append({"work_date": d, "shift": "early", "employee_login": f"pick{i}",
                          "process": "Pack" if on_pack else "PickWork",
-                         "units": 800 if on_pack else 1000, "hours": 10})
+                         "units": xt_units if on_pack else 1000, "hours": 10})
         for i in range(ship_n):
             aday.append({"work_date": d, "shift": "early", "employee_login": f"ship{i}", "process": "ShipWork",
                          "units": 1000, "hours": 10})
@@ -64,7 +65,7 @@ def world(pick_n=10, pick_need=5, ship_n=0, ship_need=0, xt_on_pack=2, vets=5, c
             # Someone with no Hours on Function row: no home department.
             aday.append({"work_date": d, "shift": "early", "employee_login": "nobody", "process": "Pack",
                          "units": 900, "hours": 10})
-        units = vets * 1000 + xt_on_pack * 800
+        units = vets * vet_units + xt_on_pack * xt_units
         # Planned at 90 an hour: the mix of 100s and 80s runs at about
         # 94, so a shift that makes its units also makes its rate.
         pday.append({"work_date": d, "shift": "early", "process": "Pack", "department": "PackDept",
@@ -481,8 +482,8 @@ check("sample data renders the grid", r.status_code == 200 and "Standards by shi
 check("with the summary line and the reasons panel", "standards</span>" in html and " proposed" in html
       and "Why change these standards?" in html)
 check("and says plainly that it is sample data", "made-up site" in html)
-check("every verdict class is one of the eight", all(v in ("keep", "increase", "decrease", "switch", "hire", "no_data",
-                                                            "hold", "home_only")
+check("every verdict class is one of the nine", all(v in ("keep", "increase", "decrease", "switch", "hire", "no_data",
+                                                           "hold", "home_only", "fix_rate")
       for v in __import__("re").findall(r'class="xs-cell xs-(\w+)"', html)))
 check("without a model the reasons are the computed evidence", "Computed evidence" in html
       and "replayed shifts missed plan" in html)
@@ -818,7 +819,8 @@ check("the endpoint answers with grid and summary slots", data.get("status") == 
 check("the model is told the season, the training hours and the policies",
       sent["context"].get("seasons")
       and sent["context"].get("train_hours_default") == db.get_xt_cost_model()["default_train_hours"]
-      and all("home_only" in st and "options" in st and "curve" in st for st in sent["standards"]))
+      and all("home_only" in st and "options" in st and "curve" in st for st in sent["standards"])
+      and "site_answers" in sent["context"] and any(st.get("shift_outcomes") for st in sent["standards"]))
 homes = [st for st in sent["standards"] if st["home_only"]]
 check("a pick that breaks a staffing policy is refused, and the page says so",
       (not homes) or (data["counted"]["refused"] >= len(homes) and "Refused" in data["slots"]["ai:" + homes[0]["id"]]),
@@ -882,7 +884,8 @@ with area_p.session_transaction() as sess:
     sess["login"], sess["role"] = "am_x", "area_manager"
 area_p.post("/ld-management/cross-training/model/policies", data={"action": "text", "policies": ""})
 check("an area manager cannot change them", policy_text() == "spp = home\ndept:Ship Dock = home")
-html = pc.get("/ld-management/cross-training?tab=model&sample=1").get_data(as_text=True)
+html = pc.get("/ld-management/cross-training?tab=model&mview=config&sample=1",
+             follow_redirects=True).get_data(as_text=True)
 check("the policies are on the page for everyone, with a rule naming nothing flagged as doing nothing",
       'id="xs-policies"' in html and "Home team only" in html and "not in the data" in html)
 with application.application.test_request_context("/ld-management/cross-training?tab=model"):
@@ -904,6 +907,167 @@ db.set_current_site("SCN2")
 st = application._xt_eval_settings()
 check("unsaved, the site's defaults apply: Peak from 20 November, SPP from Pack Singles",
       st["seasons"][0]["start"] == "11-20" and st["policies"]["process:spp"] == ["pack singles"])
+
+print("\n8. Why shifts met plan, or did not")
+c = cell(world(vets=4), 2)
+d = c["diagnosis"]
+check("four veterans at 100 and two cross-trainees at 80: every shift short of hours, so people",
+      d["n"] == 10 and d["missed"] == 10 and d["causes"] == {"people": 10} and not d["drivers"], d["causes"])
+row = d["rows"][0]
+check("and the shift says by how many: 60 hours worked against 66.7 needed, about 0.7 of a person",
+      row["hours"] == 60 and row["needed_hours"] == 66.7 and row["people_short"] == 0.7, row)
+slow = world(vet_units=800)
+c = cell(slow, 2)
+d = c["diagnosis"]
+check("veterans at 80 against a plan of 90: the hours were there, the rate was not",
+      d["causes"] == {"rate": 10}, d["causes"])
+check("and the low rate is put on the veterans, at their usual rate (a standing gap, not a bad day)",
+      d["drivers"] == [{"driver": "veterans", "detail": "at their usual rate, which is under plan", "n": 10}], d["drivers"])
+check("so the increase the replay wants (to 3) is withheld: fix the rate first, target kept",
+      c["verdict"] == "fix_rate" and c["rate_from"] == 3 and c["new_target"] is None and c["training_hours"] == 0,
+      (c["verdict"], c.get("rate_from")))
+check("and the evidence says more cross-trainees would not fix it",
+      any("lost to rate, not to people" in x for x in c["evidence"])
+      and any("would not have fixed these shifts" in x for x in c["evidence"]), c["evidence"])
+check("the same shortfall from people is still an increase",
+      cell(world(vets=4), 2)["verdict"] == "increase")
+c = X.evaluate(world(vets=4), [{"process": "Pack", "shift": "early", "target": 2, "source_departments": ["Pick"]}],
+               {"min_shifts": 11})["cells"][("Pack", "early")]
+check("with fewer shifts than the minimum, the target is kept and the evidence says what the replay would have done",
+      c["verdict"] == "keep" and c["thin_from"] == "increase" and c["thin_to"] == 3
+      and any("Only 10 shifts to judge on" in x for x in c["evidence"]), (c["verdict"], c.get("thin_from")))
+check("and a standard with no data keeps its target too, saying so",
+      application._xt_cell_text({"verdict": "no_data", "target": 3, "sources": ["Pick"]}, 0.95)[1]
+      == "Keep 3 · no data to judge")
+
+
+def contended(priority=None):
+    prep = world(ship_n=3, ship_need=5)
+    paths = [{"process": "Pack", "shift": "early", "target": 2, "source_departments": ["Pick"]},
+             {"process": "ShipWork", "shift": "early", "target": 5, "source_departments": ["Pick"]}]
+    return X.evaluate(prep, paths, {"lend_priority": priority or {}})["cells"]
+
+
+cells = contended()
+pack = cells[("Pack", "early")]
+check("two standards asking Pick for 7 when it can spare 5: both are marked contended",
+      pack.get("contention") and pack["contention"][0]["days"] == 10 and pack["contention"][0]["with"] == ["ShipWork"]
+      and cells[("ShipWork", "early")].get("contention"), pack.get("contention"))
+check("shared out evenly, Pack's 2 still get 1.4 people, enough for its 1,000-unit gap",
+      pack["shared_coverage"] == 1.0, pack.get("shared_coverage"))
+pack = contended({"pick|early": ["shipwork"]})[("Pack", "early")]
+check("when a manager says ShipWork comes first, Pack gets nothing on those shifts and says so",
+      pack["shared_coverage"] == 0.0 and pack["coverage"] == 1.0
+      and any("shared out, the current target covers 0% instead of 100%" in x for x in pack["evidence"]),
+      pack.get("shared_coverage"))
+prep = X.Prepared({"roster": [], "hours": [{"employee_login": "a", "fclm_mapped": "Pick", "merged_function": "Pack",
+                                            "trained_status": "Trained", "shift": "early"}],
+                   "calendar": [], "process_day": [], "associate_day": [], "owner_overrides": {"Pack": "PackDept"}},
+                  today=TODAY)
+check("an owner given in an answer wins over the one the data implies", prep.owner["pack"] == "packdept")
+
+rt = X.rate_table(world())
+pk = next(r for r in rt["rows"] if r["key"] == "pack")
+check("rate insights: Pack veterans 100 an hour on 500 hours, cross-trainees 80 on 200, 20% lower",
+      pk["vet"] == {"rate": 100.0, "hours": 500.0} and pk["xt"] == {"rate": 80.0, "hours": 200.0}
+      and pk["xt_vs_vet"] == -20 and pk["by_department"][0]["department"] == "Pick", pk)
+
+import subprocess
+code = ("import json, hashlib, xt_planning as X; from datetime import date; "
+        "d = X.sample_data([{'process': 'Pick', 'shift': 'early', 'target': 6, 'source_departments': ['Receive']}], "
+        "today=date(2026, 10, 1), weeks=6); "
+        "print(hashlib.md5(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest())")
+digests = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          env=dict(os.environ, PYTHONHASHSEED=str(seed)),
+                          cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))).stdout.strip()
+           for seed in (1, 2, 3)}
+check("the sample is the same in every web worker (it once followed the hash seed)", len(digests) == 1, digests)
+
+print("\n9. The overview, the evidence page and the Configuration tab")
+html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
+import re as _re
+links = [x.replace("&amp;", "&") for x in _re.findall(r'class="xs-rec[^"]*" href="([^"]+)"', html)]
+check("the standards path overview is on the model tab with recommended targets as links",
+      'id="xs-overview"' in html and len(links) >= 10 and "Cross-training to Inbound" in html, len(links))
+html2 = pc.get("/ld-management/cross-training?tab=model&mview=config&sample=1", follow_redirects=True).get_data(as_text=True)
+back = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
+check("after opening Configuration, the Standards tab still opens Standards (the view is not remembered as a filter)",
+      'id="xs-overview"' in back and '<h2 class="xs-title">Configuration' not in back)
+check("and the configuration is no longer on it", 'id="xs-config"' not in html and 'id="xs-policies"' not in html
+      and "mview=config" in html)
+r = pc.get(links[0])
+page = r.get_data(as_text=True)
+cell_id = _re.search(r"cell=([^&]+)", links[0]).group(1)
+check("a recommendation opens its full argument: verdict, evidence, curve, every shift, alternatives, context",
+      r.status_code == 200 and all(x in page for x in ("The argument", "How coverage rises with the target",
+                                                         "Why shifts met plan, or did not", "Every replayed shift",
+                                                         "What it was judged under")), r.status_code)
+check("one row per replayed shift", page.count("<tr class=") >= 8, page.count("<tr class="))
+check("an unknown standard goes back to the tab with a reason",
+      "not in the current evaluation" in pc.get("/ld-management/cross-training/model/standard?cell=nothing%7Cearly&sample=1",
+                                                follow_redirects=True).get_data(as_text=True))
+html = pc.get("/ld-management/cross-training?tab=model&mview=config&sample=1", follow_redirects=True).get_data(as_text=True)
+check("Configuration holds the questions, the settings, the policies and what it has learned",
+      all(x in html for x in ('id="xs-questions"', 'id="xs-config"', 'id="xs-policies"', "Fewest shifts to move a target"))
+      and "Questions are off on sample data" in html)
+check("and Insights shows veteran and cross-trainee rates per process",
+      "Rates per process" in pc.get("/ld-management/cross-training?tab=insights",
+                                    follow_redirects=True).get_data(as_text=True))
+
+print("\n10. Questions that build the context")
+slow = world(vets=4, xt_units=500)
+paths = [{"process": "Pack", "shift": "early", "target": 2, "source_departments": ["Pick"]}]
+st = dict(X.DEFAULTS, seasons=[{"name": "Peak", "start": "11-20", "end": "01-03", "protect": True}], min_shifts=11)
+res = X.evaluate(slow, paths, st)
+qs = application._xt_questions(slow, res, st, {"policy_rules": [{"kind": "process", "name": "Smart Paper", "known": False,
+                                                                  "allowed": ["Pack Singles"]}],
+                                                "policy_processes": ["Pack"]}, {})
+kinds = {q["kind"]: q for q in qs}
+check("it asks why cross-trainees run 50% under veterans, with the figures",
+      "rate" in kinds and "50% lower" in kinds["rate"]["text"], [q["text"] for q in qs])
+check("it asks whether a thinly evidenced standard really runs on that shift", "thin" in kinds)
+check("it asks what a policy that matches nothing is called", "policy" in kinds and "Smart Paper" in kinds["policy"]["text"])
+check("and whether there is a season besides Peak", "season" in kinds and "Besides Peak" in kinds["season"]["text"])
+check("an answered question is not asked again",
+      not any(q["kind"] == "rate" for q in application._xt_questions(
+          slow, res, st, {"policy_rules": [], "policy_processes": []}, {"rate:pack": {"value": "learning"}})))
+
+
+def answers_setting(key):
+    db.set_current_site(SITE2)
+    value = db.get_app_setting(key)
+    db.set_current_site("SCN2")
+    return json.loads(value) if value else None
+
+
+fc.post("/ld-management/cross-training/model/answer", data={"qid": "owner:smart paper", "value": "Pack Singles",
+                                                             "process": "Smart Paper", "question": "Who owns it?"})
+check("answering who owns a process sets the owner, and keeps the answer",
+      answers_setting("xt_process_owners") == {"Smart Paper": "Pack Singles"}
+      and answers_setting("xt_answers")["owner:smart paper"]["value"] == "Pack Singles")
+fc.post("/ld-management/cross-training/model/answer", data={"qid": "owner:smart paper", "action": "forget"})
+check("forgetting it undoes the owner", answers_setting("xt_process_owners") == {}
+      and "owner:smart paper" not in answers_setting("xt_answers"))
+fc.post("/ld-management/cross-training/model/answer", data={"qid": "priority:pick|early", "value": "ShipWork"})
+check("answering which standard comes first sets the lending order",
+      answers_setting("xt_lend_priority") == {"pick|early": ["shipwork"]})
+r = fc.post("/ld-management/cross-training/model/answer", data={"qid": "season:other", "value": "",
+                                                                 "note": "Prime Day = 07-31"}, follow_redirects=True)
+check("a season that cannot be read is refused with the format", "Prime Day = 07-08 to 07-12" in r.get_data(as_text=True))
+fc.post("/ld-management/cross-training/model/answer", data={"qid": "season:other", "value": "",
+                                                             "note": "Prime Day = 07-08 to 07-12 protect"})
+db.set_current_site(SITE2)
+seasons = application._xt_eval_settings()["seasons"]
+db.set_current_site("SCN2")
+check("and one that can is added to the seasons the replay respects",
+      [x["name"] for x in seasons] == ["Peak", "Prime Day"] and seasons[1]["protect"], seasons)
+db.set_current_site(SITE2)
+conn = db.get_db()
+conn.execute("DELETE FROM app_settings WHERE key IN (?,?,?,?)",
+             ("xt_answers", "xt_process_owners", "xt_lend_priority", "xt_seasons"))
+conn.commit()
+conn.close()
+db.set_current_site("SCN2")
 
 print("\n" + "=" * 62)
 if fails:

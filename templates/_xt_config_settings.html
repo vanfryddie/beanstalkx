@@ -1,0 +1,20 @@
+{#- The evaluation's settings form, on the Configuration sub-tab. -#}
+{% if can_manage_xt %}
+<section class="xs-card" id="xs-config">
+  <h3>Evaluation settings</h3>
+  <form method="POST" action="{{ url_for('xt_eval_config_save') }}" class="xs-config">
+    <label>Coverage bar (%) <input type="number" name="coverage_bar" min="50" max="100" step="1" value="{{ bar_pct }}"></label>
+    <label>Absence where it cannot be measured (%) <input type="number" name="absence_pct" min="0" max="60" step="0.5" value="{{ v.settings.absence_pct }}"></label>
+    <label>Default window (weeks) <input type="number" name="window_weeks" min="2" max="52" step="1" value="{{ v.settings.window_weeks }}"></label>
+    <label>Fewest shifts to move a target <input type="number" name="min_shifts" min="1" max="60" step="1" value="{{ v.settings.min_shifts }}" title="With fewer replayed shifts the current target is kept"></label>
+    <label>Training hours a person <input type="number" name="default_train_hours" min="1" max="400" step="1" value="{{ v.settings.default_train_hours | round | int }}"></label>
+    <label>Protect pools this many weeks before a season <input type="number" name="protect_weeks" min="0" max="26" step="1" value="{{ v.settings.protect_weeks }}"></label>
+    <label class="xs-wide">Seasons, one per line, month-day to month-day. "protect" holds every cross-training pool on and before it.
+      <textarea name="seasons" rows="2" placeholder="Peak = 11-20 to 01-03 protect">{{ v.settings.season_text }}</textarea></label>
+    <label class="xs-wide">FCLM function → process, one per line (for associate-day files that only carry FCLM names)
+      <textarea name="function_map" rows="4" placeholder="RF Pick = Pick&#10;MultiLowDensityPick = Pick">{% for k, p in function_map.items() %}{{ k }} = {{ p }}
+{% endfor %}</textarea></label>
+    <div><button class="btn btn-gold btn-sm" type="submit">Save</button></div>
+  </form>
+</section>
+{% endif %}

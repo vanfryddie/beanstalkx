@@ -147,6 +147,39 @@ feeds it an invented site for the **Sample data** toggle.
 
   Reasoning goes through `_clm_vet_reasons()` like every generated
   sentence.
+- **Why a shift missed is part of the verdict** (`shift_diagnosis`). Each
+  replayed shift's shortfall is split exactly into units missing for want
+  of hours (people) and units lost to rate (hours worked under plan). The
+  bigger loser of the two groups, veterans or cross-trainees, is the
+  driver, at their usual rate or below it.
+  - Where half or more of the misses were rate, an increase becomes
+    `fix_rate`: target kept, and the cost of buying headcount for a rate
+    gap stated.
+  - Scenarios check this against the past window.
+- **Too few shifts keep the target** (`min_shifts`, default 8), with the
+  move the replay would have made stated. No data keeps it too.
+- **Shared spare** (`_shared_contention`). Standards drawing on one
+  department the same day can ask for more than it has spare. That is
+  shared pro rata, or in the order a manager gave, and reported as
+  `shared_coverage`. Verdicts are not changed; which standard gives way is
+  a decision.
+- **Questions** (`_xt_questions`, Configuration sub-tab) cover:
+  - a missing owner, a policy matching nothing, contended spare, a large
+    cross-trainee rate gap, a thin standard, other seasons.
+
+  Answers live in `xt_answers`. Some are applied (`xt_process_owners`,
+  `xt_lend_priority`, the policy and season text), and all go to the
+  model as `site_answers`. Off on Sample data.
+- **The sample must not depend on the hash seed.** It drew crews from a
+  set, and two web workers showed different "sample" verdicts.
+  `test_xt_planning.py` generates it under three seeds.
+- The model tab has two sub-tabs (`mview`: standards / config). `mview` is
+  `VIEW_MEMORY_EPHEMERAL`: remembered as a sticky filter, it sent every
+  later link to the tab back to Configuration.
+- The standards path overview (`_xt_path_overview`) mirrors the Standards
+  tab's paths with the recommendation in blue. It links to
+  `/model/standard?cell=…`: the full argument, curve, every shift,
+  alternatives and context.
 - The data contract for sites is `LDIS_Day_Plan_Data_Spec.md`; templates
   are in `data_templates/` and downloadable from the Data Upload tab.
 
@@ -186,7 +219,7 @@ holds a Midway session.
 
 ## Context the replay respects
 
-Configured on the model tab (Evaluation settings), parsed by
+Configured on the model tab's Configuration sub-tab, parsed by
 `xt_planning.parse_policies` / `parse_seasons`. A setting never saved
 uses `DEFAULT_POLICIES` / `DEFAULT_SEASONS`; an empty saved value means
 cleared and must stay cleared.
