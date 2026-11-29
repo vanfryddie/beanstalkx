@@ -10889,8 +10889,13 @@ def load_planning_data(since=None):
     associate_day = [dict(r) for r in conn.execute(
         "SELECT work_date, shift, employee_login, process, units, hours FROM associate_day" + where, params).fetchall()]
     conn.close()
+    try:
+        owners = json.loads(get_app_setting("xt_process_owners") or "{}")
+    except ValueError:
+        owners = {}
     return {"roster": roster, "hours": hours, "calendar": calendar,
-            "process_day": process_day, "associate_day": associate_day, "lend_rules": get_lend_rules()}
+            "process_day": process_day, "associate_day": associate_day, "lend_rules": get_lend_rules(),
+            "owner_overrides": owners if isinstance(owners, dict) else {}}
 
 
 
