@@ -333,12 +333,17 @@ python3 perf/bedrock_probe.py PASTE_ANOTHER_PROFILE_ID
 3. Within a minute, entries in **Why change these standards?** change
    from the computed evidence to short written explanations, each marked
    **Generated**, and the footer reads **Amazon Bedrock explanations**.
-4. Under every standard in the grid an **AI:** line appears. It is the
-   model's own prediction, with the coverage LDIS recomputed for it. The
-   **Why change these standards?** panel opens with a summary: how many
-   predictions agree with the replay, how many differ, and how many were
-   refused for breaking a staffing policy. Each change also shows the AI
-   prediction in full, with its confidence and the checks.
+4. The recommendations become the AI's. The first time, a banner says "The AI is working on N
+   recommendations", and the page reloads by itself when they are in, usually within a minute.
+   From then on, every standard leads with the AI's pick:
+   - an **AI:** line in the grid;
+   - an **AI** tag on the blue target in the overview;
+   - **AI recommends** in the Why panel and on the evidence page.
+
+   The replay's own answer sits under each as **Replay: …**. LDIS re-runs every pick on the replay
+   of past shifts and shows its own coverage and training hours, not the model's. A pick that
+   breaks a staffing policy is refused, and the replay's recommendation is shown there instead.
+   Recommendations are stored, and re-asked only when a standard's evidence changes (and once a day).
 
 If something goes wrong later, the page keeps the computed evidence and
 carries on. To see why:

@@ -79,7 +79,7 @@ with sync_playwright() as p:
     pg.add_script_tag(content=harness("headerIndex", "gridIndex", "unitsKey", "functionNameFor", "parseRollup",
                                       "cleanStation", "numberAt", "ownText", "pprNumber", "parsePPR",
                                       "parseRosterPage", "pprDayUrl", "rosterPageUrl", "pad", "fclmDate", "rollupUrl",
-                                      "activePaths", "reportSpan", "rollupWeekUrl"))
+                                      "activePaths", "reportSpan", "rollupWeekUrl", "rollupDayUrl"))
     rollup = pg.evaluate("(h) => parseRollup(h, {key: 'each_stp', label: 'Each StP'})", ROLLUP)
     old = pg.evaluate("(h) => parseRollup(h, {key: 'pick', label: 'Pick'})", OLD_ROLLUP)
     ppr = pg.evaluate("(h) => parsePPR(h)", PPR)
@@ -94,6 +94,7 @@ with sync_playwright() as p:
     spans = pg.evaluate("""(h) => [reportSpan(h), reportSpan(h.replace('| Day 2026/11/27', '| Week 2026/11/22')),
                                    reportSpan('<html>no header</html>')]""", ROLLUP)
     week_url = pg.evaluate("() => rollupWeekUrl('SCN2', '1003016', '2026-08-09')")
+    day_url = pg.evaluate("() => rollupDayUrl('SCN2', '1003016', '2026-10-20')")
     b.close()
 
 want = expected_rollup()
@@ -141,6 +142,9 @@ check("a report's own header says what span it covers",
       spans[0] == {"span": "day", "start": "2026-11-27"} and spans[1] == {"span": "week", "start": "2026-11-22"}
       and spans[2] is None, spans)
 check("a week is asked for as a week", "spanType=Week" in week_url and "startDateWeek=2026%2F08%2F09" in week_url)
+check("an old day is asked for as FCLM's day, not an intraday window",
+      "spanType=Day" in day_url and "startDateDay=2026%2F10%2F20" in day_url and "Intraday" not in day_url
+      and "processId=1003016" in day_url, day_url)
 check("the PPR is asked for one whole day", "spanType=Day" in urls["ppr"] and "startDateDay=2026%2F11%2F26" in urls["ppr"])
 check("the roster asks for every column the sync reads",
       all(c.replace(" ", "+") in urls["roster"] for c in ("Shift+Pattern", "User+ID", "Employee+ID")))
@@ -162,9 +166,9 @@ def wipe():
     for table in ("employee_roster", "associate_day", "associate_week", "process_volume", "fclm_sync_log",
                   "xt_hours", "shift_calendar"):
         conn.execute(f"DELETE FROM {table}")
-    conn.execute("DELETE FROM app_settings WHERE key IN (?, ?, ?, ?, ?)",
+    conn.execute("DELETE FROM app_settings WHERE key IN (?, ?, ?, ?, ?, ?)",
                  ("fclm_sync_settings", "fclm_ppr_map", "xt_function_process_map", "fclm_week_state",
-                  "fclm_area_departments"))
+                  "fclm_area_departments", "fclm_intraday_horizon"))
     conn.commit()
     conn.close()
 
@@ -367,7 +371,7 @@ def matched(script, url):
 for page in ("/ld-management/settings", "/ld-management/cross-training", "/overview", "/scorecards"):
     check(f"the served script is injected on {page}", matched(served, "http://localhost" + page))
 check("the served reader knows where to post", "/fclm/sync/plan" in served and "/fclm/sync/day" in served
-      and "__LDIS_FCLM" not in served and "1.3.0-" in served)
+      and "__LDIS_FCLM" not in served and "1.4.0-" in served)
 
 print("\n3b. Hours on Function, derived from FCLM")
 P = db.fclm_proficiency
@@ -560,10 +564,78 @@ check("the week route stores a week, with its timings and nothing else", r.statu
                                                                              "bytes": 3000000, "seconds": 2.1},
       r.get_json())
 
+print("\n3d. Older days, past FCLM's intraday history")
+# The incident: FCLM answers an intraday Function Rollup for about five
+# weeks back. Every older day came back with nobody on it, was logged
+# "empty", and was planned again on every run — the history never got
+# past 26 October however often it was read.
+wipe()
+db.set_current_site(SITE)
+db.record_fclm_roster(roster, taken_by="test")
+conn = db.get_db()
+for back in range(1, 29):
+    conn.execute("INSERT INTO fclm_sync_log (sync_date, kind, status, detail) VALUES (?,?,?,?)",
+                 ((date.today() - timedelta(days=back)).isoformat(), "day", "complete", "{}"))
+conn.commit()
+conn.close()
+plan = {d["date"]: d for d in db.fclm_due_days()}
+back = lambda n: (date.today() - timedelta(days=n)).isoformat()
+check("days inside 30 are read as an intraday window, older ones as FCLM's day",
+      plan[back(29)]["span"] == "intraday" and plan[back(30)]["span"] == "intraday"
+      and plan[back(31)]["span"] == "day" and plan[back(34)]["span"] == "day", {k: v["span"] for k, v in plan.items()})
+res = db.record_fclm_day(back(29), [], [], [], taken_by="test", span="intraday")
+check("an intraday read that comes back empty is logged as empty, with the span it tried",
+      res["status"] == "empty" and res["span"] == "intraday")
+check("and teaches where FCLM's intraday history ends", db.fclm_intraday_horizon() == 28, db.fclm_intraday_horizon())
+plan = {d["date"]: d for d in db.fclm_due_days()}
+check("so that day, and every day past it, is read by day next time",
+      plan[back(29)]["span"] == "day" and plan[back(30)]["span"] == "day", {k: v["span"] for k, v in plan.items()})
+day = back(29)
+conn = db.get_db()
+conn.execute("INSERT INTO associate_day (work_date, shift, employee_login, process, units, hours, source) "
+             "VALUES (?,?,?,?,?,?,?)", (day, "early", "zqanna", "Stow Each Nike", 10, 4, "fclm"))
+conn.commit()
+conn.close()
+
+
+def stored_on(d):
+    conn = db.get_db()
+    n = conn.execute("SELECT COUNT(*) AS n FROM associate_day WHERE work_date = ?", (d,)).fetchone()["n"]
+    conn.close()
+    return n
+
+
+db.record_fclm_day(day, [], [], [], taken_by="test", span="day")
+check("an empty answer leaves what an earlier read stored (it once deleted the day first)", stored_on(day) == 1)
+res = db.record_fclm_day(day, rows, ppr_items, [], taken_by="test", span="day",
+                         spans=[{"span": "day", "start": back(30)}])
+check("a report that answers for another date is not filed under this one",
+      res["status"] == "wrong_span" and res["answered_for"] == [back(30)] and stored_on(day) == 1, res)
+res = db.record_fclm_day(day, week_rows, ppr_items, [], taken_by="test", span="day",
+                         spans=[{"span": "day", "start": day}])
+check("read by day, with the report saying it is that day, it is stored complete",
+      res["status"] == "complete" and res["span"] == "day" and stored_on(day) > 1, res)
+check("and is no longer due", day not in [d["date"] for d in db.fclm_due_days()])
+r = client().post("/fclm/sync/day", json={"date": back(31), "rows": rows, "ppr": [], "span": "day",
+                                          "spans": [{"span": "day", "start": back(32)}]})
+check("the day route passes the span and checks the dates too", r.status_code == 200
+      and r.get_json()["status"] == "wrong_span", r.get_json())
+served = client().get("/floor/provider.user.js").get_data(as_text=True)
+check("the served reader reads old days by day and says which span it used",
+      "rollupDayUrl" in served and "body.span" in served and "@version      1.4.0" in served)
+
 print("\n4. The whole loop, in a browser")
 wipe()
 db.set_current_site(SITE)
+# The run must cross the intraday edge, so the script is seen asking for
+# both kinds of day: the edge at 7 days back, and the four newest days
+# already stored, puts the six due days at 5–10 days back.
+PRESET_DONE = 4
+db.set_app_setting("fclm_intraday_horizon", 7, "test")
 conn = db.get_db()
+for n in range(1, PRESET_DONE + 1):
+    conn.execute("INSERT INTO fclm_sync_log (sync_date, kind, status, detail) VALUES (?,?,?,?)",
+                 ((date.today() - timedelta(days=n)).isoformat(), "day", "complete", "{}"))
 for login, dept, fn in (("zqanna", "Pack Singles", "Stow Each Nike"), ("zqbert", "RSP", "Stow Each Nike")):
     conn.execute("INSERT INTO xt_hours (fc, fclm_mapped, employee_login, merged_function, trained_status) "
                  "VALUES (?,?,?,?,?)", ("ZQ89", dept, login, fn, "Trained"))
@@ -586,9 +658,13 @@ window.GM_xmlhttpRequest = function (opts) {
   window.__fclmAsked.push(opts.url);
   var body = '<html><body>nothing here</body></html>';
   var week = /startDateWeek=(\\d{4})%2F(\\d{2})%2F(\\d{2})/.exec(opts.url);
+  var day = /startDate(?:Day|Intraday)=(\\d{4})%2F(\\d{2})%2F(\\d{2})/.exec(opts.url);
+  var kind = opts.url.indexOf('spanType=Intraday') >= 0 ? 'Intraday' : 'Day';
+  // Like FCLM, the report names the span it was asked for.
   if (opts.url.indexOf('functionRollup') >= 0 && opts.url.indexOf('processId=1003016') >= 0)
     body = week ? window.__fx.rollup.replace('| Day 2026/11/27', '| Week ' + week[1] + '/' + week[2] + '/' + week[3])
-                : window.__fx.rollup;
+         : day ? window.__fx.rollup.replace('| Day 2026/11/27', '| ' + kind + ' ' + day[1] + '/' + day[2] + '/' + day[3])
+         : window.__fx.rollup;
   else if (opts.url.indexOf('processPathRollup') >= 0) body = window.__fx.ppr.replace('</tbody>',
     '<tr class="lineItem"><td class="lineItemName"><div><a onmouseover="firePopup(\\'VRET\\',\\'1003034#1003056#\\',\\'x\\');">' +
     'VRET Idle</a></div></td><td class="unitType">EACH</td><td class="actualVolume numeric"><div class="original">0</div></td>' +
@@ -639,7 +715,7 @@ with sync_playwright() as p:
 srv.shutdown()
 check("the reader ran without a page error", not errors, errors[:2])
 check("the Data Upload card finds the installed script and names its version",
-      "is installed in this browser" in presence and "1.3.0-" in presence, presence)
+      "is installed in this browser" in presence and "1.4.0-" in presence, presence)
 check("Sync now, pressed while the automatic run is reading, is answered at once that it is already reading",
       len(acks) == 1 and acks[0].get("running") is True, acks)
 check("and the card shows that, or the progress after it — never 'no answer'",
@@ -659,7 +735,11 @@ conn.close()
 check("it read the roster first, so the day's people could be named", rostered == 6, rostered)
 results = [x for x in (done.get("days") or []) if x]
 check("then the due days and weeks, each stored complete", synced_days >= 1 and synced_weeks >= 1
-      and synced_days + synced_weeks == len(results), (synced_days, synced_weeks, len(results)))
+      and synced_days - PRESET_DONE + synced_weeks == len(results), (synced_days, synced_weeks, len(results)))
+rollups = [u for u in asked if "functionRollup" in u and "spanType=Week" not in u]
+check("days inside the intraday edge are read as a window, days past it as FCLM's day",
+      any("spanType=Intraday" in u for u in rollups) and any("spanType=Day&startDateDay=" in u for u in rollups)
+      and all(("spanType=Intraday" in u) != ("spanType=Day" in u) for u in rollups), len(rollups))
 check("weeks are stored as weeks", week_rows_stored > 0 and db.fclm_weeks_supported() is True, week_rows_stored)
 check("and the people in them", logins >= {"zqanna", "zqbert"} and stored > 0, logins)
 skipped = sum(len(x.get("skipped") or []) for x in results)

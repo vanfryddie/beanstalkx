@@ -1,8 +1,9 @@
-{#- The evaluation's settings form, on the Configuration sub-tab. -#}
+{#- The evaluation's settings, as fields of the Configuration tab's one
+    form (_xt_config.html): saved with everything else, in one go. -#}
 {% if can_manage_xt %}
 <section class="xs-card" id="xs-config">
   <h3>Evaluation settings</h3>
-  <form method="POST" action="{{ url_for('xt_eval_config_save') }}" class="xs-config">
+  <div class="xs-config">
     <label>Coverage bar (%) <input type="number" name="coverage_bar" min="50" max="100" step="1" value="{{ bar_pct }}"></label>
     <label>Absence where it cannot be measured (%) <input type="number" name="absence_pct" min="0" max="60" step="0.5" value="{{ v.settings.absence_pct }}"></label>
     <label>Default window (weeks) <input type="number" name="window_weeks" min="2" max="52" step="1" value="{{ v.settings.window_weeks }}"></label>
@@ -14,7 +15,6 @@
     <label class="xs-wide">FCLM function → process, one per line (for associate-day files that only carry FCLM names)
       <textarea name="function_map" rows="4" placeholder="RF Pick = Pick&#10;MultiLowDensityPick = Pick">{% for k, p in function_map.items() %}{{ k }} = {{ p }}
 {% endfor %}</textarea></label>
-    <div><button class="btn btn-gold btn-sm" type="submit">Save</button></div>
-  </form>
+  </div>
 </section>
 {% endif %}

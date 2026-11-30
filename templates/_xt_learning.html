@@ -24,7 +24,7 @@
     <thead><tr><th scope="col">Department</th><th scope="col">Shift</th><th scope="col">Cannot lend on</th><th scope="col">Why</th><th scope="col"></th></tr></thead>
     <tbody>{% for r in L.rules %}<tr><th scope="row">{{ r.department }}</th><td>{{ (r.shift or 'every shift') | capitalize }}</td>
       <td>{% for w in r.weekdays %}{{ L.weekdays[w] }}{{ ', ' if not loop.last }}{% endfor %}</td><td class="wrap">{{ r.reason }}</td>
-      <td>{% if can_manage_xt %}<form method="POST" action="{{ url_for('xt_learning_save') }}"><button class="btn btn-ghost btn-sm" name="delete_rule" value="{{ r.id }}" type="submit">Remove</button></form>{% endif %}</td></tr>{% endfor %}</tbody>
+      <td>{% if can_manage_xt %}<label class="xs-check"><input type="checkbox" name="delete_rule" value="{{ r.id }}"> remove</label>{% endif %}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% else %}<p class="xs-sub">None yet. Disagree with a recommendation because a department cannot lend on certain days, and it becomes one.</p>{% endif %}
 
@@ -42,10 +42,7 @@
   {% else %}<p class="xs-sub">Nothing applied yet. Mark a recommendation "I've applied it" and it is scored once two weeks have passed.</p>{% endif %}
 
   <h4 class="xs-learn-h">Site notes for the explanation model</h4>
-  <form method="POST" action="{{ url_for('xt_learning_save') }}">
-    <textarea name="notes" rows="4" maxlength="4000" class="xs-notes" placeholder="What the numbers cannot show: peak dates, a layout change, who is in training, which lends are agreed between OMs…" {{ 'disabled' if not can_manage_xt }}>{{ L.notes }}</textarea>
-    {% if can_manage_xt %}<div><button class="btn btn-gold btn-sm" type="submit">Save notes</button></div>{% endif %}
-  </form>
+  <textarea name="notes" rows="4" maxlength="4000" class="xs-notes" placeholder="What the numbers cannot show: peak dates, a layout change, who is in training, which lends are agreed between OMs…" {{ 'disabled' if not can_manage_xt }}>{{ L.notes }}</textarea>
 
   {% if L.feedback %}
   <h4 class="xs-learn-h">Feedback given</h4>
@@ -54,7 +51,7 @@
     <tbody>{% for f in L.feedback[:20] %}<tr><td>{{ (f.created_at or '')[:10] }}</td><th scope="row">{{ f.process }} · {{ f.shift }}</th>
       <td>{{ f.decision | capitalize }}{% if f.verdict %} <span class="xm-dim">({{ f.verdict }}{% if f.proposed_target is not none %} to {{ f.proposed_target }}{% endif %})</span>{% endif %}</td>
       <td class="wrap">{{ f.reason or (L.reasons.get(f.reason_kind) if f.reason_kind else '') }}</td>
-      <td>{% if can_manage_xt %}<form method="POST" action="{{ url_for('xt_learning_save') }}"><button class="btn btn-ghost btn-sm" name="delete_feedback" value="{{ f.id }}" type="submit">Remove</button></form>{% endif %}</td></tr>{% endfor %}</tbody>
+      <td>{% if can_manage_xt %}<label class="xs-check"><input type="checkbox" name="delete_feedback" value="{{ f.id }}"> remove</label>{% endif %}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
 </details>

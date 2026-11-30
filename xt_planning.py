@@ -1082,9 +1082,14 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
     """Every cell. `standards` is the tool's defined paths: dicts with
     process, shift, target, source_departments."""
     settings = dict(DEFAULTS, **(settings or {}))
+    # A standard names its process in the standards' own words; FCLM may
+    # call it something else ("Pack Multis" against "Pack Multi"). Without
+    # the link nothing matches its volume, and every shift reads "no
+    # data". A manager's answer supplies it.
+    aliases = {_key(k): v for k, v in (settings.get("process_aliases") or {}).items() if v}
     cells = {}
     for path in standards:
-        p = _key(path.get("process"))
+        p = _key(aliases.get(_key(path.get("process")), path.get("process")))
         if not p or path.get("shift") not in SHIFTS:
             continue
         prep.process_names.setdefault(p, path["process"])

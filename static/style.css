@@ -5281,3 +5281,24 @@ a.xs-rec:not(.is-changed) { font-weight: 600; }
 .xi-rate-more { font-weight: 400; font-size: 12px; }
 .xi-rate-more summary { cursor: pointer; color: var(--text-lo); }
 .xi-rate-more ul { margin: 4px 0; padding-left: 16px; }
+
+/* The AI leads, the replay checks: the replay's line sits under the AI's
+   in the grid and the overview, smaller and neutral. */
+.xs-cell-replay, .xs-ov-replay { display: block; font-size: 11px; color: var(--text-lo); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xs-ai-tag { display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10px; font-weight: 700;
+  background: var(--viz-series-1); color: #fff; vertical-align: 1px; }
+.xs-replay-head { margin: 8px 0 2px; font-size: 11.5px; font-weight: 600; color: var(--text-lo); text-transform: uppercase; letter-spacing: .04em; }
+.xs-ai-banner { border-left: 3px solid var(--viz-series-1); }
+
+/* Configuration is one form: choices inline, one save bar that stays in
+   reach at the bottom of the screen while there is anything to save. */
+.xs-check { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; white-space: nowrap;
+  text-transform: none; letter-spacing: normal; font-weight: 400; color: inherit; }
+.xs-check input { width: auto; margin: 0; }
+.xs-policy-edit input[type=text] { width: 100%; min-width: 12ch; }
+.xs-policy-edit select { max-width: 100%; }
+.xs-policy-who-cell { display: flex; flex-direction: column; gap: 4px; min-width: 18ch; }
+.xs-policy-edit tr.is-new td { background: rgba(127,138,153,.04); }
+.xs-savebar { position: sticky; bottom: 0; z-index: 5; display: flex; justify-content: flex-end; align-items: center; gap: 12px;
+  flex-wrap: wrap; margin: 14px 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--bg, var(--panel, #fff)); box-shadow: 0 -4px 16px rgba(0,0,0,.06); }

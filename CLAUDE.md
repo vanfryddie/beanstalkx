@@ -140,7 +140,15 @@ feeds it an invented site for the **Sample data** toggle.
   never be attached to a real login, even as a demonstration.
 - **Home department comes from Hours on Function**, not the roster: the
   roster's Department ID is a cost centre spanning several departments.
-- **The grid's verdicts are computed; the model predicts beside them.**
+- **The AI recommends; the replay checks.** Where Bedrock is configured,
+  the recommendation the page leads with (grid line, blue overview target,
+  Why panel, evidence page) is the model's. The replay's verdict sits under
+  it as the check; a refused pick, or none yet, leaves the replay's in
+  front and says so. Predictions are stored (`xt_ai_predictions`, keyed by
+  basis/window/site-or-sample and standard, with a hash of the evidence),
+  re-asked only when that hash moves, 16 standards a call, three calls at
+  once. The page calls `/model/standards-predict` while any are pending
+  and reloads once.
   `/model/standards-predict` asks the language model for its own action,
   target and source per standard. It gets the coverage curves, every
   allowed alternative with its trained-now count, the seasons, training
@@ -179,6 +187,14 @@ feeds it an invented site for the **Sample data** toggle.
 - **The sample must not depend on the hash seed.** It drew crews from a
   set, and two web workers showed different "sample" verdicts.
   `test_xt_planning.py` generates it under three seeds.
+- **A standard's process may be called something else in FCLM.** With no
+  volume on any shift the replay cannot judge it; one "name" question per
+  process links it (`xt_process_aliases`, applied in `evaluate` and
+  `_xt_cell_key`), instead of a "does it run?" question per shift.
+- **Configuration is one form** (`xt_config_save_all`): answers, settings,
+  policy rows, notes, forget/remove ticks, one save and one reload. A bad
+  field is named and skipped; the rest save. Do not add a form of its own
+  inside it.
 - The model tab has two sub-tabs (`mview`: standards / config). `mview` is
   `VIEW_MEMORY_EPHEMERAL`: remembered as a sticky filter, it sent every
   later link to the tab back to Configuration.
@@ -211,6 +227,13 @@ holds a Midway session.
   button on L&D Settings. A test that injects the script by hand cannot
   see that; `test_fclm_sync.py` checks the served @match lines against
   the pages the sync is used from.
+- **FCLM keeps intraday detail for about five weeks.** Older days asked
+  for as an intraday window came back empty, were logged "empty" and were
+  read again every run, so history stopped at 26 October. Days past
+  `fclm_intraday_horizon()` (30 by default, lowered by an empty intraday
+  read) are planned with `span: "day"` and read with `spanType=Day`. A
+  report whose header says it is a Day for another date is refused
+  (`wrong_span`). An empty answer never deletes what an earlier read stored.
 - Trained status is **derived from FCLM only** (`db.rebuild_hours_from_fclm`):
   the proficiency formula over 60/90/180-day hours, written in the LDMT
   layout and loaded through `ingest_xt_hours_csv`.

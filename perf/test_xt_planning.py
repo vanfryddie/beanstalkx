@@ -485,8 +485,8 @@ check("and says plainly that it is sample data", "made-up site" in html)
 check("every verdict class is one of the nine", all(v in ("keep", "increase", "decrease", "switch", "hire", "no_data",
                                                            "hold", "home_only", "fix_rate")
       for v in __import__("re").findall(r'class="xs-cell xs-(\w+)"', html)))
-check("without a model the reasons are the computed evidence", "Computed evidence" in html
-      and "replayed shifts missed plan" in html)
+check("without a model the page says the AI is off and shows the replay's reasons", "The AI is off" in html
+      and "The replay (AI off)" in html and "replayed shifts missed plan" in html)
 d = (date.today() + timedelta(days=2)).isoformat()
 r = c.get(f"/ld-management/cross-training?tab=model&sample=1&dp_process=Pack+Singles&dp_shift=early&dp_date={d}"
           "&dp_volume=30000", follow_redirects=True)
@@ -569,7 +569,13 @@ db.init_db()
 conn = db.get_db()
 for table in ("xt_feedback", "xt_lend_rules"):
     conn.execute(f"DELETE FROM {table}")
-conn.execute("DELETE FROM app_settings WHERE key = ?", ("xt_site_notes",))
+# Everything this suite writes on the scratch site, cleared first too: a
+# run that stopped partway (a crash, a deliberate break) skips the cleanup
+# at the end and would otherwise fail the next run for that reason alone.
+SCRATCH_KEYS = ("xt_site_notes", "xt_staffing_policies", "xt_seasons", "xt_default_train_hours", "xt_protect_weeks",
+                "xt_eval_coverage_bar", "xt_min_shifts", "xt_answers", "xt_process_aliases", "xt_eval_absence_pct",
+                "xt_process_owners", "xt_lend_priority")
+conn.execute(f"DELETE FROM app_settings WHERE key IN ({','.join('?' * len(SCRATCH_KEYS))})", SCRATCH_KEYS)
 conn.commit()
 conn.close()
 db.set_current_site("SCN2")
@@ -684,8 +690,8 @@ def stub(body):
 
 bedrock_client.set_transport(stub)
 html = c.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
-check("with a model, the panel says so and the loader is on the page",
-      "Amazon Bedrock explanations" in html and "/model/standards-explain" in html)
+check("with a model, the page says the AI is making its recommendations and asks for them",
+      "The AI is working on" in html and "/model/standards-predict" in html)
 r = c.get("/ld-management/cross-training/model/standards-explain?sample=1")
 data = r.get_json()
 check("the explain endpoint fills the reasons", data["status"] == "ok" and data["slots"], data.get("status"))
@@ -809,28 +815,53 @@ def predict_stub(body):
 os.environ["LDIS_BEDROCK_MODEL_ID"] = os.environ.get("LDIS_BEDROCK_MODEL_ID") or "stub-model"
 bedrock_client.set_transport(predict_stub)
 pc = client("SCN2")
+
+
+def clear_predictions():
+    conn = db.get_db()
+    # Bound, not inlined: a literal % is psycopg2's placeholder.
+    conn.execute("DELETE FROM xt_ai_predictions WHERE context LIKE ?", ("%|sample|%",))
+    conn.commit()
+    conn.close()
+
+
+clear_predictions()
 html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
-check("the page asks for predictions and has a slot in every judged cell",
-      "/model/standards-predict" in html and 'data-llm-slot="ai:' in html and 'data-llm-slot="ai-summary"' in html)
+check("with no recommendations stored, the page says the AI is working on them and asks for them",
+      "The AI is working on" in html and "/model/standards-predict" in html)
 data = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
 sent = predict_payloads[-1] if predict_payloads else {"context": {}, "standards": []}
-check("the endpoint answers with grid and summary slots", data.get("status") == "ok"
-      and any(k.startswith("ai:") for k in data["slots"]) and "ai-summary" in data["slots"], data.get("status"))
-check("the model is told the season, the training hours and the policies",
+check("the endpoint asks the model about every standard, in batches, and stores the answers",
+      data.get("status") == "ok" and data["stored"] > 16 and data["pending"] == 0 and len(predict_payloads) >= 2, data)
+check("the model is told the season, the training hours, the policies and why shifts missed",
       sent["context"].get("seasons")
       and sent["context"].get("train_hours_default") == db.get_xt_cost_model()["default_train_hours"]
-      and all("home_only" in st and "options" in st and "curve" in st for st in sent["standards"])
+      and all("home_only" in st and "options" in st and "curve" in st and "replay" in st for st in sent["standards"])
       and "site_answers" in sent["context"] and any(st.get("shift_outcomes") for st in sent["standards"]))
+html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
+check("then the page leads with the AI: its recommendation in the grid, the overview and the Why panel",
+      "Recommendations by the AI" in html and "AI: " in html and 'class="xs-ai-tag"' in html
+      and "AI recommends" in html and "The replay's check" in html and "The AI is working on" not in html)
+check("with the replay's answer kept beside each as the check", "Replay: " in html and "Checked on the replay" in html)
 homes = [st for st in sent["standards"] if st["home_only"]]
-check("a pick that breaks a staffing policy is refused, and the page says so",
-      (not homes) or (data["counted"]["refused"] >= len(homes) and "Refused" in data["slots"]["ai:" + homes[0]["id"]]),
-      data.get("counted"))
-check("a sentence with an invented figure is dropped", data["dropped"] >= 1
-      and not any("31337" in v for v in data["slots"].values()))
+check("a pick that breaks a staffing policy is refused, and the replay's recommendation is shown there",
+      (not homes) or "the AI's pick broke a staffing policy" in html)
+check("a sentence with an invented figure is dropped", data["dropped"] >= 1 and "31337" not in html)
 check("no login leaves the server", not any("smp0" in json.dumps(x) for x in predict_payloads))
+asked = len(predict_payloads)
+again = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
+check("nothing is asked again while the evidence has not changed", again["stored"] == 0 and again["pending"] == 0
+      and len(predict_payloads) == asked, again)
+link = __import__("re").findall(r'href="(/ld-management/cross-training/model/standard\?[^"]+)"', html)
+page = pc.get(link[0].replace("&amp;", "&")).get_data(as_text=True) if link else ""
+check("the evidence page leads with the AI's recommendation too", "AI recommends" in page or "AI's pick was refused" in page)
+clear_predictions()
 bedrock_client.set_transport(lambda body: (_ for _ in ()).throw(RuntimeError("down")))
 data = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
-check("when the model is down, no prediction and nothing errors", data["status"] == "error" and not data["slots"])
+html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
+check("when the model is down nothing is stored, nothing errors, and the replay's recommendations stand",
+      data["status"] == "error" and data["stored"] == 0 and "Standards by shift" in html)
+clear_predictions()
 bedrock_client.set_transport(None)
 os.environ.pop("LDIS_BEDROCK_MODEL_ID", None)
 
@@ -887,7 +918,7 @@ check("an area manager cannot change them", policy_text() == "spp = home\ndept:S
 html = pc.get("/ld-management/cross-training?tab=model&mview=config&sample=1",
              follow_redirects=True).get_data(as_text=True)
 check("the policies are on the page for everyone, with a rule naming nothing flagged as doing nothing",
-      'id="xs-policies"' in html and "Home team only" in html and "not in the data" in html)
+      'id="xs-policies"' in html and "home team only" in html.lower() and "not in the data" in html)
 with application.application.test_request_context("/ld-management/cross-training?tab=model"):
     view = {"policy_rules": application._xt_policy_rules("SPP = Pack Singles\nRebin = home"), "sample": False,
             "settings": {"policy_text": ""}, "departments": [], "policy_processes": []}
@@ -895,12 +926,69 @@ with application.application.test_request_context("/ld-management/cross-training
     editable = application.render_template("_xt_policies.html", v=view, can_manage_xt=True)
 check("someone who cannot change standards sees the policies but not the editor",
       "Pack Singles" in readonly and "Home team only" in readonly and "/model/policies" not in readonly
-      and "/model/policies" in editable)
+      and 'name="policy_name_0"' in editable and 'name="policy_name_0"' not in readonly)
+print("\n7b. One save for the whole Configuration tab")
+r = fc.post("/ld-management/cross-training/model/configuration", data={
+    "coverage_bar": "90", "absence_pct": "99", "min_shifts": "10",
+    "policy_rows": "3",
+    "policy_name_0": "SPP", "policy_kind_0": "process", "policy_allowed_0": "Pack Singles",
+    "policy_name_1": "Ship Dock", "policy_kind_1": "dept", "policy_home_1": "1",
+    "policy_name_2": "Rebin", "policy_kind_2": "process", "policy_allowed_2": "",
+    "answer__season:other": "", "note__season:other": "Prime Day = 07-08 to 07-12 protect",
+    "question__season:other": "Another season?",
+    "notes": "Peak runs to 3 January this year."}, follow_redirects=True)
+text = r.get_data(as_text=True)
+db.set_current_site(SITE2)
+st = application._xt_eval_settings()
+notes = db.get_site_notes()
+db.set_current_site("SCN2")
+check("many changes go in with one save: the bar, the minimum shifts, policies, an answer and the notes",
+      st["coverage_bar"] == 0.9 and st["min_shifts"] == 10 and st["policies"] == {"process:spp": ["pack singles"],
+                                                                                  "dept:ship dock": []}
+      # The seasons were cleared on purpose further up, so the answer's is the only one.
+      and [x["name"] for x in st["seasons"]] == ["Prime Day"] and notes == "Peak runs to 3 January this year.",
+      (st["coverage_bar"], st["min_shifts"], st["policies"], st["seasons"]))
+check("and one message says what was saved", "Saved: coverage bar, fewest shifts to move a target" in text
+      and "staffing policies" in text and "1 answer" in text and "site notes" in text)
+check("while a field that cannot be taken is named and the rest still saved",
+      "Not saved: Absence must be between 0 and 60" in text and st["absence_pct"] != 99)
+check("and a policy row with nobody named is not saved as home-only", "say who may staff Rebin" in text
+      and "process:rebin" not in st["policies"])
+r = fc.post("/ld-management/cross-training/model/configuration", data={"forget": ["season:other"]},
+            follow_redirects=True)
+check("forgetting answers goes in the same save", "1 answer forgotten" in r.get_data(as_text=True))
+
+print("\n7c. A standard whose process FCLM calls something else")
+named = world()
+npaths = [{"process": "Packing", "shift": "early", "target": 2, "source_departments": ["Pick"]}]
+res = X.evaluate(named, npaths, dict(X.DEFAULTS))
+qs = application._xt_questions(named, res, dict(X.DEFAULTS), {"policy_rules": [], "policy_processes": []}, {})
+name_q = [q for q in qs if q["kind"] == "name"]
+check("no volume on any shift asks once which FCLM process it is, not once per shift",
+      len(name_q) == 1 and "“Packing”" in name_q[0]["text"] and ("Pack", "Pack") in name_q[0]["options"]
+      and not any(q["kind"] == "thin" for q in qs), [q["text"] for q in qs])
+res = X.evaluate(named, npaths, dict(X.DEFAULTS, process_aliases={"packing": "Pack"}))
+check("with the names linked it is judged on Pack's volume", res["cells"][("Pack", "early")]["verdict"] == "keep",
+      list(res["cells"]))
+fc.post("/ld-management/cross-training/model/configuration",
+        data={"answer__name:packing": "Pack", "question__name:packing": "Which is Packing?"})
+db.set_current_site(SITE2)
+linked = application._xt_eval_settings()["process_aliases"]
+db.set_current_site("SCN2")
+check("answering links the names for the evaluation", linked == {"packing": "Pack"}, linked)
+fc.post("/ld-management/cross-training/model/configuration", data={"forget": ["name:packing"]})
+db.set_current_site(SITE2)
+linked = application._xt_eval_settings()["process_aliases"]
+db.set_current_site("SCN2")
+check("and forgetting the answer unlinks them", linked == {}, linked)
+
 # Leave the scratch site as found: the checks above end on SCN2.
 db.set_current_site(SITE2)
 conn = db.get_db()
-conn.execute("DELETE FROM app_settings WHERE key IN (?,?,?,?)",
-             ("xt_staffing_policies", "xt_seasons", "xt_default_train_hours", "xt_protect_weeks"))
+conn.execute("DELETE FROM app_settings WHERE key IN (?,?,?,?,?,?,?,?,?,?)",
+             ("xt_staffing_policies", "xt_seasons", "xt_default_train_hours", "xt_protect_weeks",
+              "xt_eval_coverage_bar", "xt_min_shifts", "xt_site_notes", "xt_answers", "xt_process_aliases",
+              "xt_eval_absence_pct"))
 conn.commit()
 conn.close()
 db.set_current_site("SCN2")

@@ -16,6 +16,8 @@
     <span><strong>{{ fclm_coverage }}</strong> of {{ f.settings.backfill_days }} days of history stored{% if f.newest_complete %} · newest {{ f.newest_complete }}{% endif %}
       <span class="xi-dim">({{ f.complete }} read day by day{% if fclm_weeks is sameas false %}; FCLM does not answer week spans here, so every day is read{% else %}, the older history by week{% endif %})</span></span>
     {% if f.partial %}<span class="fsync-warn">{{ f.partial | length }} incomplete ({{ f.partial[:3] | join(', ') }}{{ '…' if f.partial | length > 3 }}) — read again on the next run</span>{% endif %}
+    <span class="xi-dim">Days up to {{ f.intraday_horizon }} back are read shift by shift (06:00 to 06:00); older days by FCLM's own day,
+      because FCLM keeps intraday detail for only about five weeks.</span>
     {% if fclm_coverage < f.settings.backfill_days %}<span>{{ f.settings.backfill_days - fclm_coverage }} days still to read, {{ f.settings.days_per_run }} days or weeks per run</span>{% endif %}
     {% set hb = f.hours_detail %}
     <span>Trained status: {% if f.hours_table.from_fclm %}from FCLM{% if f.hours %}, rebuilt {{ (f.hours.taken_at or '')[:16].replace('T', ' ') }}{% if hb.people %} · {{ '{:,}'.format(hb.people) }} people{% endif %}{% endif %}

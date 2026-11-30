@@ -2541,6 +2541,16 @@ def init_db():
             reason_kind TEXT,
             reason TEXT
         );
+        CREATE TABLE IF NOT EXISTS xt_ai_predictions (
+            context TEXT NOT NULL,
+            cell_id TEXT NOT NULL,
+            item_hash TEXT NOT NULL,
+            prediction TEXT,
+            checked TEXT,
+            model_id TEXT,
+            created_at TEXT,
+            PRIMARY KEY (context, cell_id)
+        );
         CREATE TABLE IF NOT EXISTS xt_lend_rules (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             department TEXT NOT NULL,
@@ -11053,9 +11063,25 @@ def fclm_due_days(today=None):
     settings = get_fclm_sync_settings()
     today = today or date.today()
     conn = get_db()
-    done = {r["sync_date"] for r in conn.execute(
-        "SELECT sync_date FROM fclm_sync_log WHERE kind = 'day' AND status = 'complete'").fetchall()}
+    logs = {r["sync_date"]: dict(r) for r in conn.execute(
+        "SELECT sync_date, status, detail FROM fclm_sync_log WHERE kind = 'day'").fetchall()}
     conn.close()
+    done = {d for d, r in logs.items() if r["status"] == "complete"}
+    horizon = fclm_intraday_horizon()
+
+    def span_for(day, back):
+        # Past the intraday edge, by Day. Inside it, an intraday read that
+        # already came back empty or for the wrong date is not tried again.
+        if back > horizon:
+            return "day"
+        last = logs.get(day)
+        if last and last["status"] in ("empty", "wrong_span"):
+            try:
+                tried = json.loads(last.get("detail") or "{}").get("span", "intraday")
+            except ValueError:
+                tried = "intraday"
+            return "day" if tried == "intraday" else "intraday"
+        return "intraday"
     due = []
     daily_back = settings["backfill_days"]
     if fclm_weeks_supported() is not False:
@@ -11067,7 +11093,8 @@ def fclm_due_days(today=None):
         start = fclm_day_start(day)
         begin = datetime.fromisoformat(f"{day}T{start}")
         due.append({"date": day, "window_start": begin.strftime("%Y-%m-%dT%H:%M"),
-                    "window_end": (begin + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")})
+                    "window_end": (begin + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
+                    "span": span_for(day, back)})
         if len(due) >= settings["days_per_run"]:
             break
     return due
@@ -11148,13 +11175,61 @@ def fclm_plan_rate(process_ids, ppr, manual_items=None):
     return (round(rate, 2) if rate else None), best.get("name")
 
 
-def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=None):
+# How far back FCLM serves a Function Rollup over an intraday window.
+# Past it the report comes back with nobody on it: at SCN2 it stopped at
+# 26 October when read on 30 November (35 days), and every older day was
+# read, stored as empty, and read again on every run, for ever. Older
+# days are read with spanType=Day instead. The default sits inside what
+# was seen; an empty intraday read of an older day teaches the real edge.
+FCLM_INTRADAY_DAYS = 30
+FCLM_INTRADAY_FLOOR = 7
+
+
+def fclm_intraday_horizon():
+    """Days back FCLM still answers an intraday Function Rollup, as
+    learned (see record_fclm_day), else the default."""
+    value = _as_number(get_app_setting("fclm_intraday_horizon"))
+    return int(value) if value and value >= FCLM_INTRADAY_FLOOR else FCLM_INTRADAY_DAYS
+
+
+def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=None, span="intraday",
+                    spans=None):
     """Store one operating day read from FCLM as associate day and
     process day, replacing whatever an earlier read of that day stored.
 
     A row whose employee id nobody can name, or whose person has no
     shift on record, is counted and left out — never filed under a guess,
     since the replay would then count a stranger as present on a shift."""
+    # Each report names the date it covers in its header. One that answers
+    # for another date than the one asked — an out-of-range request FCLM
+    # quietly moved — must not be filed under this one.
+    # Only a report that says it is a Day is judged: that header is known
+    # from a real report ("| Day 2026/11/27"); what an intraday one prints
+    # is not, and refusing every real read over a guess would be worse.
+    wrong = sorted({s.get("start") for s in (spans or [])
+                    if s.get("span") == "day" and s.get("start") and s.get("start") != day})
+    if wrong:
+        conn = get_db()
+        detail = {"span": span, "answered_for": wrong[:5], "timing": timing or {}}
+        _fclm_log(conn, day, "day", "wrong_span", 0, detail, taken_by)
+        conn.commit()
+        conn.close()
+        return {"date": day, "status": "wrong_span", "rows": 0, **detail}
+    if not rows:
+        # Nothing came back. Whatever an earlier read stored for this day
+        # stays: an empty answer is not evidence the day was empty. An
+        # intraday read of an older day that comes back empty says where
+        # FCLM's intraday history ends, and the plan reads by Day from there.
+        back = (date.today() - date.fromisoformat(day)).days
+        if span == "intraday" and back > FCLM_INTRADAY_FLOOR and back <= fclm_intraday_horizon():
+            set_app_setting("fclm_intraday_horizon", back - 1, taken_by or "system")
+        conn = get_db()
+        detail = {"span": span, "failed": [str(f)[:60] for f in (failed or [])][:50], "timing": timing or {},
+                  "skipped": list(skipped or [])[:60]}
+        _fclm_log(conn, day, "day", "empty", 0, detail, taken_by)
+        conn.commit()
+        conn.close()
+        return {"date": day, "status": "empty", "rows": 0, **detail}
     people = fclm_people()
     canonical = _fclm_process_names()
     mapping = get_function_process_map()
@@ -11235,6 +11310,7 @@ def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=
               "unmapped_functions": sorted(unmapped)[:30], "no_plan_rate": sorted(no_plan)[:30],
               "people": len({k[1] for k in work}), "processes": len({k[1] for k in by_process}),
               "timing": timing or {}, "skipped": list(skipped or [])[:60]}
+    detail["span"] = span
     status = "complete" if not failed and rows else ("partial" if rows else "empty")
     _fclm_log(conn, day, "day", status, len(work), detail, taken_by)
     conn.commit()
@@ -11304,7 +11380,7 @@ def fclm_sync_status(today=None):
     conn.close()
     days = [logs.get((d, "day")) for d in window]
     complete = [d for d in window if (logs.get((d, "day")) or {}).get("status") == "complete"]
-    partial = [d for d in window if (logs.get((d, "day")) or {}).get("status") in ("partial", "empty")]
+    partial = [d for d in window if (logs.get((d, "day")) or {}).get("status") in ("partial", "empty", "wrong_span")]
     latest = next((logs[(d, "day")] for d in window if (d, "day") in logs), None)
     detail = json.loads(latest["detail"]) if latest and latest.get("detail") else {}
     roster = logs.get((today.isoformat(), "roster")) or next(
@@ -11318,6 +11394,7 @@ def fclm_sync_status(today=None):
             "partial": partial, "missing": len(window) - len(complete) - len(partial),
             "newest_complete": complete[0] if complete else None, "latest": latest, "latest_detail": detail,
             "roster": roster, "roster_detail": json.loads(roster["detail"]) if roster and roster.get("detail") else {},
+            "intraday_horizon": fclm_intraday_horizon(),
             "hours": hours_build, "hours_detail": json.loads(hours_build["detail"]) if hours_build and hours_build.get("detail") else {},
             "hours_table": xt_hours_freshness()}
 
@@ -11785,6 +11862,42 @@ def add_lend_rule(department, shift, weekdays, reason, created_by, feedback_id=N
     conn.commit()
     conn.close()
     return new_id
+
+
+def get_ai_predictions(context):
+    """The language model's stored recommendations for one way of judging
+    (basis, window, site or sample), by standard. Each carries the hash of
+    the evidence it was made on, so a page can tell a current one from one
+    the data has since moved under."""
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM xt_ai_predictions WHERE context = ?", (context,)).fetchall()
+    conn.close()
+    out = {}
+    for r in rows:
+        row = dict(r)
+        try:
+            row["prediction"] = json.loads(row.get("prediction") or "{}")
+            row["checked"] = json.loads(row.get("checked") or "{}")
+        except ValueError:
+            continue
+        out[row["cell_id"]] = row
+    return out
+
+
+def save_ai_predictions(context, items, model_id=None):
+    """Store recommendations: [{cell_id, item_hash, prediction, checked}]."""
+    conn = get_db()
+    now = _now()
+    for item in items:
+        conn.execute(
+            "INSERT INTO xt_ai_predictions (context, cell_id, item_hash, prediction, checked, model_id, created_at) "
+            "VALUES (?,?,?,?,?,?,?) ON CONFLICT (context, cell_id) DO UPDATE SET item_hash=excluded.item_hash, "
+            "prediction=excluded.prediction, checked=excluded.checked, model_id=excluded.model_id, "
+            "created_at=excluded.created_at",
+            (context, item["cell_id"], item["item_hash"], json.dumps(item["prediction"], default=str),
+             json.dumps(item["checked"], default=str), model_id, now))
+    conn.commit()
+    conn.close()
 
 
 def get_lend_rules():

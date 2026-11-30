@@ -1,0 +1,12 @@
+{#- The AI's recommendation for one standard, `c`, with the app's check
+    of it: the coverage and training hours are the replay's, never the
+    model's, and a pick below the bar or departing from the replay says so. -#}
+{% set ai = c.ai %}
+<div class="xs-ai-why">
+  <p class="xs-ai-head"><span class="clm-llm-tag">AI recommends</span> <strong>{{ ai.label }}</strong>
+    {% if ai.confidence is not none %}<span class="xm-dim">· {{ (ai.confidence * 100) | round | int }}% sure</span>{% endif %}
+    {% if c.ai_stale %}<span class="xm-dim">· made before the latest data; an update is on its way</span>{% endif %}</p>
+  {% if ai.reasoning %}<p>{{ ai.reasoning }}</p>{% endif %}
+  <p class="xs-ai-check">Checked on the replay: {% if ai.coverage is not none %}{{ (ai.coverage * 100) | round | int }}% of past shifts covered{% else %}no coverage to compute{% endif %}{% if ai.new_trainees %}, {{ ai.new_trainees }} to train ({{ '%g' % ai.training_hours }} h){% else %}, nobody new to train{% endif %}{% if ai.agrees %}; the replay agrees{% else %}; the replay alone would say: {{ c.replay_line }}{% endif %}.</p>
+  {% for flag in ai.flags or [] %}<p class="clm-llm-flag">{{ flag | capitalize }}.</p>{% endfor %}
+</div>

@@ -22,7 +22,7 @@
 // ==UserScript==
 // @name         LDIS Floor Sync
 // @namespace    ldis
-// @version      1.3.0-__LDIS_BUILD__
+// @version      1.4.0-__LDIS_BUILD__
 // @description  Sweeps FCLM for who is on the floor, and once a day reads yesterday's Function Rollup, Process Path Rollup and Employee Roster, and posts them to the L&D Operations Console.
 // @match        __LDIS_MATCH__
 // @grant        GM_xmlhttpRequest
@@ -41,7 +41,7 @@
 
     var CONFIG_URL = '__LDIS_CONFIG__';
     var POST_URL = '__LDIS_POST__';
-    var READER_VERSION = '1.3.0-__LDIS_BUILD__';
+    var READER_VERSION = '1.4.0-__LDIS_BUILD__';
     var FCLM_PLAN_URL = '__LDIS_FCLM_PLAN__';
     var FCLM_DAY_URL = '__LDIS_FCLM_DAY__';
     var FCLM_ROSTER_URL = '__LDIS_FCLM_ROSTER__';
@@ -1041,6 +1041,16 @@
         });
     }
 
+    /* FCLM keeps intraday detail for about five weeks. An older day asked
+       for as an intraday window comes back with nobody on it, so the
+       server plans those days as spanType=Day: FCLM's own calendar day. */
+    function rollupDayUrl(warehouseId, processId, day) {
+        return 'https://fclm-portal.amazon.com/reports/functionRollup?reportFormat=HTML'
+            + '&warehouseId=' + encodeURIComponent(warehouseId)
+            + '&processId=' + encodeURIComponent(processId)
+            + '&spanType=Day&startDateDay=' + encodeURIComponent(day.replace(/-/g, '/'));
+    }
+
     function rollupWeekUrl(warehouseId, processId, weekStart) {
         return 'https://fclm-portal.amazon.com/reports/functionRollup?reportFormat=HTML'
             + '&warehouseId=' + encodeURIComponent(warehouseId)
@@ -1104,6 +1114,7 @@
                 announce({ phase: 'fclm-day', date: label, done: done, total: plan.processes.length });
                 return runPooled(paths.read, plan.concurrency || 5, function (process) {
                     var url = isWeek ? rollupWeekUrl(plan.warehouse_id, process.process_id, unit.week_start)
+                        : unit.span === 'day' ? rollupDayUrl(plan.warehouse_id, process.process_id, unit.date)
                         : rollupUrl(plan.warehouse_id, process.process_id, new Date(unit.window_start), new Date(unit.window_end));
                     return timedFetch(url, stats)
                         .then(function (html) {
@@ -1132,6 +1143,8 @@
                         return postJson(FCLM_WEEK_URL, body);
                     }
                     body.date = unit.date;
+                    body.span = unit.span || 'intraday';
+                    body.spans = spans;
                     body.window_start = unit.window_start;
                     body.window_end = unit.window_end;
                     return postJson(FCLM_DAY_URL, body);
@@ -1139,7 +1152,7 @@
             });
     }
 
-    function syncDay(plan, day) { return syncSpan(plan, { kind: 'day', date: day.date, window_start: day.window_start, window_end: day.window_end }); }
+    function syncDay(plan, day) { return syncSpan(plan, { kind: 'day', date: day.date, span: day.span, window_start: day.window_start, window_end: day.window_end }); }
 
     function fclmDailySync(force) {
         if (syncState.running) return Promise.resolve(null);

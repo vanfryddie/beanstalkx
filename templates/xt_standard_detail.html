@@ -11,10 +11,12 @@
 {% block content %}
 {% set bar_pct = (c.bar * 100) | round | int if c.bar else 95 %}
 {% set d = c.diagnosis %}
-{% set rec_target = c.new_target if c.verdict in ('increase', 'decrease', 'switch') and c.new_target is not none
+{% set replay_target = c.new_target if c.verdict in ('increase', 'decrease', 'switch') and c.new_target is not none
                     else (0 if c.verdict == 'home_only' or c.not_run else c.target) %}
-{% set rec_cov = c.alternative.coverage if c.verdict == 'switch' and c.alternative
+{% set replay_cov = c.alternative.coverage if c.verdict == 'switch' and c.alternative
                  else (c.best_coverage if c.verdict in ('increase', 'decrease') else c.coverage) %}
+{% set rec_target = (0 if c.ai.action == 'remove' else (c.ai.target if c.ai.target is not none else c.target)) if c.ai_leads else replay_target %}
+{% set rec_cov = c.ai.coverage if c.ai_leads else replay_cov %}
 <p class="xm-crumb"><a href="{{ url_for('cross_training', tab='model', basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}#xs-overview">Cross Learning Model</a>
   / {{ c.process }} · {{ shifts.get(c.shift, c.shift) }}</p>
 <h1 class="page-title">{{ c.process }} · {{ shifts.get(c.shift, c.shift) }}</h1>
@@ -29,20 +31,23 @@
   <div class="xd-numbers">
     <div><span>Trained now</span><b>{{ paths | sum(attribute='trained') if paths else (c.trained_now if c.trained_now is not none else '—') }}</b></div>
     <div><span>Current target</span><b>{{ c.target }}</b></div>
-    <div><span>Recommended</span><b class="xs-rec">{{ rec_target }}</b></div>
+    <div><span>{{ 'AI recommends' if c.ai_leads else 'Replay recommends' }}</span><b class="xs-rec">{{ rec_target }}</b>
+      {% if c.ai_leads %}<em>replay: {{ replay_target }}</em>{% endif %}</div>
     <div><span>Coverage now</span><b>{{ (c.coverage * 100) | round | int ~ '%' if c.coverage is not none else '—' }}</b></div>
     <div><span>At recommended</span><b>{{ (rec_cov * 100) | round | int ~ '%' if rec_cov is not none else '—' }}</b></div>
-    <div><span>Training</span><b>{{ '%g' % (c.training_hours or 0) }} h</b><em>{{ c.new_trainees or 0 }} people</em></div>
+    {% set hours = c.ai.training_hours if c.ai_leads else c.training_hours %}
+    {% set heads = c.ai.new_trainees if c.ai_leads else c.new_trainees %}
+    <div><span>Training</span><b>{{ '%g' % (hours or 0) }} h</b><em>{{ heads or 0 }} people</em></div>
   </div>
-  <h2 class="xd-head xs-{{ c.verdict }}">{{ c.headline }}</h2>
-  <h3 class="xd-sub">The argument</h3>
+  <h2 class="xd-head xs-{{ c.shown_verdict or c.verdict }}">{{ c.headline }}</h2>
+  {% if c.ai_leads %}{% include "_xt_ai_block.html" %}
+  {% elif v.ai.enabled and c.ai and c.ai.refused %}<p class="clm-llm-flag">The AI's pick was refused: {{ c.ai.refused }}. The replay's recommendation stands.</p>
+  {% elif v.ai.enabled %}<p class="xs-sub" id="xs-ai-status" data-pending="1">The AI's recommendation for this standard is on its way.</p>{% endif %}
+  <h3 class="xd-sub">{{ "The replay's check" if c.ai_leads else 'The argument' }}</h3>
   <ol class="xd-evidence">
     {% for line in c.evidence %}<li>{{ line }}</li>{% endfor %}
   </ol>
-  {% if v.llm_enabled %}
-  <div class="xs-why-text" data-llm-slot="why:{{ c.id }}"></div>
-  <div data-llm-slot="aiwhy:{{ c.id }}"></div>
-  {% endif %}
+
 </section>
 
 {% if c.curve %}
@@ -198,24 +203,21 @@
 {% endif %}
 
 {{ viz.crosshair_script() }}
-{% if v.llm_enabled %}
+{% if v.ai.enabled and v.ai.pending %}
 <script>
 (function () {
-  var base = {scenario: {{ scenario | tojson }}, weeks: {{ v.weeks | tojson }}, basis: {{ v.basis | tojson }},
-              sample: {{ ('1' if v.sample else '') | tojson }}};
-  var qs = Object.keys(base).map(function (k) { return k + '=' + encodeURIComponent(base[k]); }).join('&');
-  [{{ url_for('xt_standards_explain') | tojson }}, {{ url_for('xt_standards_predict') | tojson }}].forEach(function (url) {
-    fetch(url + '?' + qs, {credentials: 'same-origin'})
-      .then(function (r) { return r.ok ? r.json() : {slots: {}}; })
-      .catch(function () { return {slots: {}}; })
-      .then(function (data) {
-        ['why:', 'aiwhy:'].forEach(function (prefix) {
-          var html = (data.slots || {})[prefix + {{ c.id | tojson }}];
-          var slot = document.querySelector('[data-llm-slot="' + prefix + {{ c.id | tojson }}.replace(/"/g, '') + '"]');
-          if (html && slot) { slot.innerHTML = html; }
-        });
+  // Same as the standards page: fetch what the AI still owes, then reload.
+  var url = {{ url_for('xt_standards_predict', scenario=scenario, weeks=v.weeks, basis=v.basis, sample='1' if v.sample else '') | tojson }};
+  var stored = false;
+  function step() {
+    fetch(url, {credentials: 'same-origin'}).then(function (r) { return r.ok ? r.json() : {}; })
+      .catch(function () { return {}; })
+      .then(function (d) {
+        if (d.stored) { stored = true; if (d.pending) { return step(); } }
+        if (stored) { location.reload(); }
       });
-  });
+  }
+  step();
 })();
 </script>
 {% endif %}

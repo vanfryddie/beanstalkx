@@ -73,9 +73,21 @@
 <div class="xs-summary">
   <span><strong>{{ r.processes | length }}</strong> processes · <strong>{{ r.shifts | length }}</strong> shifts ·
     <strong>{{ r.standards }}</strong> standards</span>
-  <span><strong>{{ r.changes | length }}</strong> change{{ 's' if r.changes | length != 1 }} proposed ·
-    <strong>{{ r.kept }}</strong> kept{% if r.no_data %} · {{ r.no_data }} without data{% endif %}</span>
+  <span><strong>{{ v.changes | length }}</strong> change{{ 's' if v.changes | length != 1 }} proposed{% if v.ai.enabled %} by the AI{% endif %}
+    {% if r.no_data %} · {{ r.no_data }} without data{% endif %}</span>
 </div>
+{% if v.ai.enabled %}
+<p class="xs-banner xs-ai-banner" id="xs-ai-status" data-pending="{{ v.ai.pending }}">
+  {% if v.ai.pending %}<strong>The AI is working on {{ v.ai.pending }} recommendation{{ 's' if v.ai.pending != 1 }}.</strong>
+    Each is checked against the replay of past shifts; the page fills in by itself when they are ready
+    {%- if v.ai.have %} — until then the older ones are shown{% endif %}.
+  {% else %}<strong>Recommendations by the AI</strong> ({{ v.ai.have }} standards), each checked against the replay of
+    past shifts: its coverage and training hours are recomputed, and a pick that breaks a staffing policy is refused
+    ({{ v.ai.refused }} this time) — the replay's answer is shown there instead.{% endif %}</p>
+{% else %}
+<p class="xs-banner">The AI is off — Amazon Bedrock is not configured — so these are the replay's recommendations.
+  <code>LDIS_Bedrock_Setup.md</code> says how to switch it on.</p>
+{% endif %}
 
 {% include "_xt_context_strip.html" %}
 {% include "_xt_path_overview.html" %}
@@ -83,7 +95,7 @@
 <div class="xs-layout">
   <section class="xs-card xs-grid-card">
     <h3>Standards by shift</h3>
-    <p class="xs-sub">Current source department and target headcount, and what the replay says.</p>
+    <p class="xs-sub">Current source department and target headcount, the recommendation{% if v.ai.enabled %} (the AI's, where it has one){% endif %}, and the replay's check.</p>
     <div class="dash-table-scroll">
       <table class="xs-grid">
         <colgroup><col class="xs-col-proc">{% for s in r.shifts %}<col>{% endfor %}</colgroup>
@@ -97,11 +109,11 @@
             {% set c = row.cells.get(s) %}
             <td>
               {% if c %}
-              <a class="xs-cell xs-{{ c.verdict }}" href="#why-{{ c.id | replace('|', '-') | replace(' ', '_') }}"
+              <a class="xs-cell xs-{{ c.shown_verdict or c.verdict }}" href="{{ url_for('xt_standard_detail', cell=c.id, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}"
                  title="{{ c.days }} shifts replayed{% if c.coverage is not none %}; {{ (c.coverage * 100) | round | int }}% met plan at the current target{% endif %}">
                 <span class="xs-cell-top">{{ c.text }}</span>
                 <span class="xs-cell-line">{{ c.line }}</span>
-                {% if v.llm_enabled and c.verdict != 'no_data' %}<span class="xs-cell-ai" data-llm-slot="ai:{{ c.id }}"></span>{% endif %}
+                {% if c.ai_leads %}<span class="xs-cell-replay">Replay: {{ c.replay_line }}</span>{% endif %}
               </a>
               {% else %}<span class="xs-none">—</span>{% endif %}
             </td>
@@ -122,17 +134,19 @@
 
   <aside class="xs-card xs-why">
     <h3>Why change these standards?</h3>
-    {% if v.llm_enabled %}<div data-llm-slot="ai-summary"></div>{% endif %}
-    {% if r.changes %}
+    {% if v.changes %}
     <ol class="xs-changes">
-      {% for c in r.changes %}
+      {% for c in v.changes %}
       <li id="why-{{ c.id | replace('|', '-') | replace(' ', '_') }}">
         <span class="xs-why-where">{{ c.process }} · {{ shifts.get(c.shift, c.shift) | replace(' Shift', '') }}</span>
-        <strong class="xs-why-head xs-{{ c.verdict }}">{{ c.headline }}</strong>
-        <div class="xs-why-text" data-llm-slot="why:{{ c.id }}">
+        <strong class="xs-why-head xs-{{ c.shown_verdict or c.verdict }}">{{ c.headline }}</strong>
+        {% if c.ai_leads %}
+        {% include "_xt_ai_block.html" %}
+        <p class="xs-replay-head">The replay's check</p>
+        {% endif %}
+        <div class="xs-why-text">
           {% for line in c.evidence[:2] %}<p>{{ line }}</p>{% endfor %}
         </div>
-        {% if v.llm_enabled %}<div data-llm-slot="aiwhy:{{ c.id }}"></div>{% endif %}
         <a class="xs-full" href="{{ url_for('xt_standard_detail', cell=c.id, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}">Full argument &amp; evidence, shift by shift <span aria-hidden="true">→</span></a>
         {% if c.evidence | length > 2 %}
         <details class="xs-more"><summary>All the evidence</summary>
@@ -153,7 +167,7 @@
     {% endif %}
     <div class="xs-why-foot">
       <a href="#xs-assumptions" onclick="document.getElementById('xs-assumptions').open = true">View evidence &amp; assumptions</a>
-      <span>{{ 'Amazon Bedrock explanations' if v.llm_enabled else 'Computed evidence' }}</span>
+      <span>{{ 'Recommendations by the AI (Amazon Bedrock), checked by the replay' if v.ai.enabled else 'The replay (AI off)' }}</span>
     </div>
   </aside>
 </div>
@@ -284,29 +298,35 @@
 </details>
 {% endif %}
 
-{% if v.llm_enabled and v.ready and v.result %}
+{% if v.ai.enabled and v.ai.pending %}
 <script>
 (function () {
-  // Two calls, independent: the explanations of the computed changes,
-  // and the model's own predictions for every standard. Either failing
-  // leaves the computed page as it is.
-  var urls = [
-    {% if v.result.changes %}{{ url_for('xt_standards_explain', scenario=scenario, dept=v.department or '', eval_shift=v.shift or '',
-                       weeks=v.weeks, basis=v.basis, sample='1' if v.sample else '') | tojson }},{% endif %}
-    {{ url_for('xt_standards_predict', scenario=scenario, dept=v.department or '', eval_shift=v.shift or '',
-               weeks=v.weeks, basis=v.basis, sample='1' if v.sample else '') | tojson }}
-  ];
-  urls.forEach(function (url) {
+  // Ask for the AI's recommendations still missing, a few batches a
+  // call, until none are left or a call stores nothing; then reload once
+  // so the page leads with them. Any failure leaves the page as it is
+  // and says why.
+  var url = {{ url_for('xt_standards_predict', scenario=scenario, dept=v.department or '', eval_shift=v.shift or '',
+                       weeks=v.weeks, basis=v.basis, sample='1' if v.sample else '') | tojson }};
+  var status = document.getElementById('xs-ai-status');
+  var storedAny = false;
+  function step() {
     fetch(url, {credentials: 'same-origin'})
-      .then(function (r) { return r.ok ? r.json() : {slots: {}}; })
-      .catch(function () { return {slots: {}}; })
+      .then(function (r) { return r.ok ? r.json() : {status: 'error', stored: 0}; })
+      .catch(function () { return {status: 'error', stored: 0}; })
       .then(function (data) {
-        Object.keys(data.slots || {}).forEach(function (key) {
-          var slot = document.querySelector('[data-llm-slot="' + key.replace(/"/g, '') + '"]');
-          if (slot) { slot.innerHTML = data.slots[key]; }
-        });
+        if (data.stored) { storedAny = true; }
+        if (data.stored && data.pending) {
+          if (status) { status.firstElementChild.textContent = 'The AI is working on ' + data.pending + ' more…'; }
+          return step();
+        }
+        if (storedAny) { location.reload(); return; }
+        if (status && data.status !== 'ok') {
+          status.textContent = 'The AI could not answer just now (' + (data.note || data.status) +
+            '). The replay\'s recommendations are shown; reload to try again.';
+        }
       });
-  });
+  }
+  step();
 })();
 </script>
 {% endif %}

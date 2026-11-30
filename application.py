@@ -19,6 +19,7 @@ import oidc_auth
 import tickety_client
 import bedrock_client
 import xt_planning
+from concurrent.futures import ThreadPoolExecutor
 
 application = Flask(__name__)
 application.secret_key = os.environ.get("SECRET_KEY", "dev-secret-change-me")
@@ -5280,6 +5281,7 @@ def _xt_eval_settings():
         "min_shifts": int(setting("xt_min_shifts", xt_planning.DEFAULTS["min_shifts"], 1, 60)),
         "lend_priority": _json_setting("xt_lend_priority"),
         "owner_overrides": _json_setting("xt_process_owners"),
+        "process_aliases": _json_setting("xt_process_aliases"),
         "default_train_hours": cost["default_train_hours"],
         "hourly_cost": cost["hourly_cost"],
         "train_hours": {(name or "").strip().lower(): row.get("train_hours")
@@ -5402,6 +5404,7 @@ def _xt_change_headline(cell):
 def build_standards_view(scenario="general"):
     """Everything the standards section of the page shows: the grid, the
     changes, the filters, readiness, and the day plan when asked for."""
+    scenario_name = scenario
     settings = _xt_eval_settings()
     sample = request.args.get("sample") == "1"
     try:
@@ -5422,7 +5425,8 @@ def build_standards_view(scenario="general"):
             "llm_enabled": bedrock_client.enabled(), "basis": basis, "scenario": None,
             "scenarios": db.list_scenarios(), "forecast": [], "editing": None,
             "policy_rules": [], "policy_processes": [], "unmatched_policies": [],
-            "path_overview": [], "questions": [], "answers": {}, "mview": _xt_mview()}
+            "path_overview": [], "questions": [], "answers": {}, "mview": _xt_mview(),
+            "ai": {"enabled": False, "pending": 0, "have": 0, "refused": 0}}
     view["policy_rules"] = _xt_policy_rules(settings["policy_text"])
     if not (ready or sample):
         # The paths are still worth seeing, trained against target, before
@@ -5465,7 +5469,8 @@ def build_standards_view(scenario="general"):
                 # saved edit must not be answered from the old evaluation.
                 repr(sorted(settings["policies"].items())), settings["season_text"], settings["protect_weeks"],
                 settings["default_train_hours"], repr(sorted(settings["train_hours"].items())),
-                settings["min_shifts"], repr(sorted(settings["lend_priority"].items())))
+                settings["min_shifts"], repr(sorted(settings["lend_priority"].items())),
+                repr(sorted(settings["process_aliases"].items())))
     if eval_key not in memo["evaluations"]:
         memo["evaluations"][eval_key] = xt_planning.evaluate(prep, paths, settings, department, shift, scenario)
     result = memo["evaluations"][eval_key]
@@ -5485,7 +5490,7 @@ def build_standards_view(scenario="general"):
         # replay cannot see: the standard can go, whatever the data says.
         answer = answers.get(f"thin:{cell['id']}") or {}
         cell["not_run"] = answer.get("value") == "not_run"
-    view["path_overview"] = _xt_path_overview(paths, result)
+    view["path_overview"] = _xt_path_overview(paths, result, settings["process_aliases"])
     view["questions"] = [] if sample else _xt_questions(prep, result, settings, view, answers)
     view["departments"] = sorted({d for d in prep.departments.values() if d}, key=str.lower)
     by_process = {}
@@ -5514,6 +5519,8 @@ def build_standards_view(scenario="general"):
     view["editing"] = editing
     view["edit_start"], view["edit_weeks"] = start.isoformat(), weeks_ahead
     view["forecast"] = xt_planning.forecast_table(fprep, start=start, weeks=weeks_ahead)
+    _xt_attach_ai(view, scenario_name)
+    view["path_overview"] = _xt_path_overview(paths, result, settings["process_aliases"])
     return view
 
 
@@ -5551,6 +5558,24 @@ def _xt_mview():
     return value if value in XT_MODEL_VIEWS else "standards"
 
 
+def _xt_ai_path_recommendation(cell, path_target, share):
+    """The AI's recommendation for one path, split like the replay's."""
+    ai = cell["ai"]
+    a = ai["action"]
+    if a == "remove":
+        return 0, "remove the standard"
+    if a in ("increase", "decrease", "switch") and ai.get("target") is not None:
+        return round(ai["target"] * share), ("increase" if a == "increase" else "decrease" if a == "decrease"
+                                             else f"switch to {ai.get('source')}")
+    if a == "hire":
+        return path_target, f"keep, and hire {ai.get('hire') or '?'} veterans"
+    if a == "hold":
+        return path_target, "hold"
+    if ai.get("target") is not None and ai["target"] != cell["target"]:
+        return round(ai["target"] * share), "change"
+    return path_target, "keep"
+
+
 def _xt_path_recommendation(cell, path_target, share):
     """What the overview shows for one path on one shift: the target the
     replay recommends for it, and a few words saying what kind of change
@@ -5579,7 +5604,15 @@ def _xt_path_recommendation(cell, path_target, share):
     return path_target, "keep"
 
 
-def _xt_path_overview(paths, result):
+def _xt_cell_key(process, aliases=None):
+    """The process key a standard's process is evaluated under: its own
+    name, or the FCLM name a manager linked it to."""
+    key = _xt_process_target(process)
+    linked = {(k or "").strip().lower(): v for k, v in (aliases or {}).items() if v}
+    return _xt_process_target(linked.get(key, process))
+
+
+def _xt_path_overview(paths, result, aliases=None):
     """The Cross-Training Standards tab's path overview — every approved
     and internal path, trained now against target per shift — with the
     replay's recommendation beside each, linking to its full evidence."""
@@ -5588,7 +5621,7 @@ def _xt_path_overview(paths, result):
         by_cell[cell["id"]] = cell
     shares = defaultdict(list)
     for path in paths:
-        shares[(_xt_process_target(path.get("process")), path["shift"])].append(path)
+        shares[(_xt_cell_key(path.get("process"), aliases), path["shift"])].append(path)
     titles = {("standard", "ib"): "Cross-training to Inbound", ("standard", "ob"): "Cross-training to Outbound",
               ("internal", "Inbound"): "Internal cross-training to Inbound",
               ("internal", "Outbound"): "Internal cross-training to Outbound"}
@@ -5599,18 +5632,26 @@ def _xt_path_overview(paths, result):
         row = group["rows"].setdefault((path["kind"], path["label"]), {
             "label": path["label"], "process": path.get("process"),
             "sources": path.get("source_departments") or [], "shifts": {}})
-        cell_id = f"{_xt_process_target(path.get('process'))}|{path['shift']}"
+        cell_id = f"{_xt_cell_key(path.get('process'), aliases)}|{path['shift']}"
         cell = by_cell.get(cell_id)
-        siblings = shares[(_xt_process_target(path.get("process")), path["shift"])]
+        siblings = shares[(_xt_cell_key(path.get("process"), aliases), path["shift"])]
         entry = {"trained": path.get("trained"), "target": path.get("target"), "gap": path.get("gap"),
                  "cell_id": cell["id"] if cell else None, "shared": len(siblings) > 1}
         if cell:
             total = cell["target"] or sum(p.get("target") or 0 for p in siblings)
             share = (path.get("target") or 0) / total if total else 1 / len(siblings)
-            entry["rec_target"], entry["rec_label"] = _xt_path_recommendation(cell, path.get("target"), share)
-            if entry["rec_target"] == path.get("target") and cell["verdict"] in ("increase", "decrease", "switch"):
+            entry["replay_target"], entry["replay_label"] = _xt_path_recommendation(cell, path.get("target"), share)
+            if entry["replay_target"] == path.get("target") and cell["verdict"] in ("increase", "decrease", "switch"):
                 # The process's change falls on its other paths, not this one.
-                entry["rec_label"] = "unchanged here: the change falls on the other paths"
+                entry["replay_label"] = "unchanged here: the change falls on the other paths"
+            if cell.get("ai_leads"):
+                entry["rec_target"], entry["rec_label"] = _xt_ai_path_recommendation(cell, path.get("target"), share)
+                entry["by"] = "ai"
+                entry["confidence"] = cell["ai"].get("confidence")
+            else:
+                entry["rec_target"], entry["rec_label"] = entry["replay_target"], entry["replay_label"]
+                entry["by"] = "replay"
+                entry["ai_refused"] = bool(cell.get("ai") and cell["ai"].get("refused"))
             entry["verdict"] = cell["verdict"]
             entry["changed"] = entry["rec_target"] != path.get("target")
         group["rows"][(path["kind"], path["label"])] = row
@@ -5651,7 +5692,8 @@ def _xt_questions(prep, result, settings, view, answers):
             ask(f"policy:{rule['name'].strip().lower()}", "policy",
                 f"The staffing policy for “{rule['name']}” matches no process. What is it called in FCLM?",
                 "Until it matches, the policy does nothing.",
-                [(p, p) for p in view.get("policy_processes") or []] + [("__remove__", "Remove the policy")])
+                [(p, p) for p in sorted({prep.process_names.get(q, q) for (_d, _s, q) in prep.pday}, key=str.lower)
+                 or view.get("policy_processes") or []] + [("__remove__", "Remove the policy")])
     seen = set()
     for cell in cells:
         for c in cell.get("contention") or []:
@@ -5677,7 +5719,24 @@ def _xt_questions(prep, result, settings, view, answers):
                 "with time; if it is the work they are given, it will not.",
                 [("learning", "Many are new, still learning"), ("station", "They get different stations or work"),
                  ("mapping", "Their hours are mapped wrong in FCLM"), ("unknown", "No known reason")], free=True)
+    with_volume = {p for (_d, _s, p) in prep.pday}
+    volume_names = sorted({prep.process_names.get(p, p) for p in with_volume}, key=str.lower)
+    asked_names = set()
     for cell in cells:
+        key = cell["id"].split("|")[0]
+        if cell["verdict"] == "no_data" and key not in with_volume and key not in asked_names:
+            # No volume on any shift: a name that matches nothing in FCLM,
+            # not a process that never runs. One question for the process
+            # rather than one per shift.
+            asked_names.add(key)
+            ask(f"name:{key}", "name",
+                f"No FCLM volume matches “{cell['process']}”. Which FCLM process is it?",
+                "Until the names are linked, none of its shifts can be judged, by the replay or the AI.",
+                [(n, n) for n in volume_names] + [("__none__", "It is not in FCLM")])
+    for cell in cells:
+        key = cell["id"].split("|")[0]
+        if key in asked_names:
+            continue
         if result.get("basis") == "history" and (cell["verdict"] == "no_data" or cell.get("thin_from")):
             ask(f"thin:{cell['id']}", "thin",
                 f"{cell['process']} on {cell['shift']}s has {cell.get('days') or 0} shifts with volume in the "
@@ -5946,12 +6005,14 @@ def xt_standards_explain():
 
 CLM_LLM_SYSTEM_PREDICT = """You are the cross-training planner for a fulfilment centre. For each \
 standard below (how many people from a source department are trained on another department's \
-process, per shift) predict what the standard should be for the period ahead, and say why.
+process, per shift) decide what the standard should be for the period ahead, and say why. You make the \
+recommendation: the site's managers act on your answer. The application's replay of past shifts is \
+your evidence and will check your pick, not the other way round.
 
 The application has already replayed past shifts. For each standard you get: coverage (the share \
 of replayed shifts that met plan) at each target for the current sources ("curve"), the same for \
 every other department allowed to lend ("options", with how many of its people are trained now \
-and would need training), the computed verdict, the staffing policy, the season, the forecast and \
+and would need training), what the replay's rules alone would do ("replay"), the staffing policy, the season, the forecast and \
 its accuracy, volume in and out of season, training hours per person and cost per hour, and the \
 managers' feedback and track record. Coverage is computed; you do not recompute it.
 
@@ -5981,8 +6042,8 @@ although the replay would cut it), remove (no cross-training standard). Give the
 predict (whole people), and a confidence from 0 to 1 that it is right for the period ahead.
 
 The application will recompute coverage and training for your pick and show it beside yours; a \
-pick below the bar is shown as such. You may disagree with the computed verdict when the context \
-calls for it: say what in the context does.
+pick below the bar is shown as such. Where the context calls for something other than what the \
+replay's rules alone would do, recommend that, and say what in the context does.
 
 Reasoning: two to four sentences a site manager can check. Quote only numbers that appear in that \
 standard's data or in the shared context, exactly as given (a share may be written as a \
@@ -5994,122 +6055,169 @@ Reply with JSON only: {"predictions": [{"id": "<id as given>", "action": "...", 
 XT_PREDICT_MAX = 48
 
 
+# How many standards one call to the model carries, and how many calls
+# run at once. One call for a whole site's sixty standards took longer
+# than gunicorn's 120-second worker allows; sixteen a call, three at a
+# time, answers a site in about the time of one.
+XT_PREDICT_BATCH = 16
+XT_PREDICT_WORKERS = 3
+
+
+def _xt_ai_context_key(view, scenario="general"):
+    """Which stored predictions belong to this way of judging: the same
+    standards judged on a different basis or window are different
+    questions, and the sample's are never the site's."""
+    return f"{view['basis']}|{view['weeks']}|{'sample' if view['sample'] else 'site'}|{scenario}"
+
+
+def _xt_predict_payload(view):
+    """What the model is given: the shared context, and per standard its
+    evidence. Returned as (context, {cell id: item})."""
+    result, prep, settings = view.get("result"), view.get("_prep"), view["settings"]
+    learning = view.get("learning") or {}
+    record = defaultdict(list)
+    for o in learning.get("outcomes", []):
+        if o.get("achieved") is not None:
+            record[o["process"].strip().lower()].append({
+                "shift": o["shift"], "target": o["proposed_target"],
+                "predicted_coverage": round(o["predicted_coverage"], 3), "achieved_coverage": round(o["achieved"], 3)})
+    forecast = {(f["key"], f["shift"]): f for f in view.get("forecast") or []}
+    seasons = settings.get("seasons") or []
+    today = prep.today
+    sc = view.get("_scenario")
+    ahead = xt_planning.protected_season_near(today, seasons, settings.get("protect_weeks", 8)) if seasons else None
+    context = {
+        "today": today.isoformat(), "coverage_bar": settings["coverage_bar"],
+        "season_now": (xt_planning.season_on(today, seasons) or {}).get("name"),
+        "protected_season_on_or_within_weeks": ({"name": ahead["name"], "weeks": settings.get("protect_weeks", 8)}
+                                                 if ahead else None),
+        "seasons": [{"name": x["name"], "from": x["start"], "to": x["end"], "protect": x["protect"]} for x in seasons],
+        "train_hours_default": settings.get("default_train_hours"), "cost_per_hour": settings.get("hourly_cost"),
+        "basis": result["basis"],
+        "scenario": {"name": sc["name"], "start": sc["start"], "weeks": sc["weeks"],
+                     "volume_pct": round((sc.get("multiplier") or 1) * 100)} if sc else None,
+        "site_notes": learning.get("notes") or None,
+        "site_answers": _xt_site_answers(view),
+        "lending_rules": [{"department": r["department"], "shift": r.get("shift") or "all",
+                           "weekdays": [learning["weekdays"][w] for w in r["weekdays"]],
+                           "reason": r.get("reason")} for r in learning.get("rules", [])],
+    }
+    items = {}
+    for c in result["cells"].values():
+        if c["verdict"] == "no_data":
+            continue
+        key = c["id"].split("|", 1)[0]
+        f = forecast.get((key, c["shift"]))
+        items[c["id"]] = {
+            "id": c["id"], "process": c["process"], "shift": c["shift"], "owner": c["owner"],
+            "current_target": c["target"], "sources": c.get("sources"),
+            "trained_now_by_source": c.get("trained_by_source"),
+            "policy_allowed_departments": c.get("policy"), "home_only": c.get("home_only"),
+            "not_allowed_by_policy": c.get("disallowed") or None,
+            "replay": {"verdict": c["verdict"], "new_target": c.get("new_target"),
+                       "held_from": c.get("held_from"), "hire": c.get("hire"),
+                       "new_trainees": c.get("new_trainees"), "training_hours": c.get("training_hours"),
+                       "switch_to": (c.get("alternative") or {}).get("department")},
+            "coverage_now": round(c["coverage"], 3) if c.get("coverage") is not None else None,
+            "bar_used": round(c["bar"], 3), "replayed_shifts": c["days"], "season_note": c.get("season_note"),
+            "peak_cross_trainees_used": c.get("peak_xt"), "lend_days": c.get("lend_days"),
+            "curve": c.get("curve"),
+            "options": [{k: o[k] for k in ("department", "target", "coverage", "trained_now", "new_trainees",
+                                           "lend_days", "people", "curve")} for o in (c.get("options") or [])[:6]],
+            "train_hours_per_person": c.get("train_hours"),
+            "volume_by_season": xt_planning.season_volume(prep, key, c["shift"], seasons) if seasons else None,
+            "forecast": {"units_a_day_next_4_weeks": f["forecast"], "trend_pct_a_week": f["trend_pct"],
+                         "accuracy": (f.get("quality") or {}).get("accuracy")} if f else None,
+            "manager_feedback": [{"on": (x.get("created_at") or "")[:10], "decision": x["decision"],
+                                  "verdict_then": x.get("verdict"), "reason": x.get("reason"),
+                                  "reason_kind": x.get("reason_kind")} for x in c.get("feedback") or []],
+            "track_record": record.get(c["process"].strip().lower(), [])[:6],
+            "shift_outcomes": _xt_outcomes(c),
+        }
+    return context, items
+
+
+def _xt_item_hash(context, item):
+    """The evidence a prediction was made on, as one value: a stored
+    prediction is current while this has not moved."""
+    return hashlib.sha256(json.dumps([context, item], sort_keys=True, default=str).encode()).hexdigest()[:32]
+
+
 @application.route("/ld-management/cross-training/model/standards-predict")
 def xt_standards_predict():
-    """The model's own prediction for each standard, fetched after the
-    page has loaded. The model weighs what the replay cannot (the season
-    ahead, the cost of training, feedback); the app then re-runs the
-    replay on every pick, refuses picks that break a staffing policy,
-    and shows the recomputed coverage and training hours beside it.
-    Any failure leaves the page's computed verdicts as they are."""
+    """Ask the model for its recommendation on every standard whose stored
+    one is missing or was made on evidence that has since changed, and
+    store them. The page shows the stored recommendations; it calls this
+    after loading while any are pending and reloads once they are in.
+
+    The model decides; the app checks. Each pick is re-run on the same
+    replay (its coverage and training hours are the app's, never the
+    model's), a pick that breaks a staffing policy or names a department
+    that cannot lend is refused, and every sentence quoting a figure the
+    data does not hold is dropped. Any failure leaves the page as it was."""
     login_id = _require_login()
     if not login_id:
         return jsonify({"status": "login"}), 401
     if not _can_manage_xt_definitions(login_id, _effective_role()):
         return jsonify({"status": "denied"}), 403
+    if not bedrock_client.enabled():
+        return jsonify({"status": "off", "stored": 0, "pending": 0})
     try:
-        view = build_standards_view(request.args.get("scenario") or "general")
+        scenario = request.args.get("scenario") or "general"
+        view = build_standards_view(scenario)
         result, prep, settings = view.get("result"), view.get("_prep"), view["settings"]
         if not result or prep is None:
-            return jsonify({"status": "nothing", "slots": {}})
+            return jsonify({"status": "nothing", "stored": 0, "pending": 0})
+        context, items = _xt_predict_payload(view)
+        key = _xt_ai_context_key(view, scenario)
+        stored = db.get_ai_predictions(key)
+        hashes = {cid: _xt_item_hash(context, item) for cid, item in items.items()}
         change_ids = {c["id"] for c in result["changes"]}
-        cells = sorted((c for c in result["cells"].values() if c["verdict"] != "no_data"),
-                       key=lambda c: (c["id"] not in change_ids, abs((c.get("coverage") or 0) - c["bar"])))
-        cells = cells[:XT_PREDICT_MAX]
-        if not cells:
-            return jsonify({"status": "nothing", "slots": {}})
-        learning = view.get("learning") or {}
-        record = defaultdict(list)
-        for o in learning.get("outcomes", []):
-            if o.get("achieved") is not None:
-                record[o["process"].strip().lower()].append({
-                    "shift": o["shift"], "target": o["proposed_target"],
-                    "predicted_coverage": round(o["predicted_coverage"], 3), "achieved_coverage": round(o["achieved"], 3)})
-        forecast = {(f["key"], f["shift"]): f for f in view.get("forecast") or []}
-        seasons = settings.get("seasons") or []
-        today = prep.today
-        sc = view.get("_scenario")
-        ahead = xt_planning.protected_season_near(today, seasons, settings.get("protect_weeks", 8)) if seasons else None
-        context = {
-            "today": today.isoformat(), "coverage_bar": settings["coverage_bar"],
-            "season_now": (xt_planning.season_on(today, seasons) or {}).get("name"),
-            "protected_season_on_or_within_weeks": ({"name": ahead["name"], "weeks": settings.get("protect_weeks", 8)}
-                                                     if ahead else None),
-            "seasons": [{"name": x["name"], "from": x["start"], "to": x["end"], "protect": x["protect"]} for x in seasons],
-            "train_hours_default": settings.get("default_train_hours"), "cost_per_hour": settings.get("hourly_cost"),
-            "basis": result["basis"],
-            "scenario": {"name": sc["name"], "start": sc["start"], "weeks": sc["weeks"],
-                         "volume_pct": round((sc.get("multiplier") or 1) * 100)} if sc else None,
-            "site_notes": learning.get("notes") or None,
-            "site_answers": _xt_site_answers(view),
-            "lending_rules": [{"department": r["department"], "shift": r.get("shift") or "all",
-                               "weekdays": [learning["weekdays"][w] for w in r["weekdays"]],
-                               "reason": r.get("reason")} for r in learning.get("rules", [])],
-        }
-        items = []
-        for c in cells:
-            key = c["id"].split("|", 1)[0]
-            f = forecast.get((key, c["shift"]))
-            items.append({
-                "id": c["id"], "process": c["process"], "shift": c["shift"], "owner": c["owner"],
-                "current_target": c["target"], "sources": c.get("sources"),
-                "trained_now_by_source": c.get("trained_by_source"),
-                "policy_allowed_departments": c.get("policy"), "home_only": c.get("home_only"),
-                "not_allowed_by_policy": c.get("disallowed") or None,
-                "computed": {"verdict": c["verdict"], "new_target": c.get("new_target"),
-                             "held_from": c.get("held_from"), "hire": c.get("hire"),
-                             "new_trainees": c.get("new_trainees"), "training_hours": c.get("training_hours"),
-                             "switch_to": (c.get("alternative") or {}).get("department")},
-                "coverage_now": round(c["coverage"], 3) if c.get("coverage") is not None else None,
-                "bar_used": round(c["bar"], 3), "replayed_shifts": c["days"], "season_note": c.get("season_note"),
-                "peak_cross_trainees_used": c.get("peak_xt"), "lend_days": c.get("lend_days"),
-                "curve": c.get("curve"),
-                "options": [{k: o[k] for k in ("department", "target", "coverage", "trained_now", "new_trainees",
-                                               "lend_days", "people", "curve")} for o in (c.get("options") or [])[:6]],
-                "train_hours_per_person": c.get("train_hours"),
-                "volume_by_season": xt_planning.season_volume(prep, key, c["shift"], seasons) if seasons else None,
-                "forecast": {"units_a_day_next_4_weeks": f["forecast"], "trend_pct_a_week": f["trend_pct"],
-                             "accuracy": (f.get("quality") or {}).get("accuracy")} if f else None,
-                "manager_feedback": [{"on": (x.get("created_at") or "")[:10], "decision": x["decision"],
-                                      "verdict_then": x.get("verdict"), "reason": x.get("reason"),
-                                      "reason_kind": x.get("reason_kind")} for x in c.get("feedback") or []],
-                "track_record": record.get(c["process"].strip().lower(), [])[:6],
-                "shift_outcomes": _xt_outcomes(c),
-            })
-        payload = {"context": context, "standards": items}
-        answer, status = bedrock_client.ask_json(CLM_LLM_SYSTEM_PREDICT, payload, max_tokens=8000)
-        if answer is None:
-            return jsonify({"status": status, "note": CLM_LLM_UNAVAILABLE.get(status, "unavailable"), "slots": {}})
-        by_id = {c["id"]: c for c in cells}
-        payload_by_id = {i["id"]: i for i in items}
+        pending = sorted((cid for cid in items if (stored.get(cid) or {}).get("item_hash") != hashes[cid]),
+                         key=lambda cid: (cid not in change_ids, cid))
+        if not pending:
+            return jsonify({"status": "ok", "stored": 0, "pending": 0})
+        cells = {c["id"]: c for c in result["cells"].values()}
+        batches = [pending[i:i + XT_PREDICT_BATCH] for i in range(0, len(pending), XT_PREDICT_BATCH)]
+        batches = batches[:XT_PREDICT_WORKERS * 2]
+
+        def ask(batch):
+            return bedrock_client.ask_json(CLM_LLM_SYSTEM_PREDICT,
+                                           {"context": context, "standards": [items[c] for c in batch]},
+                                           max_tokens=8000)
+        with ThreadPoolExecutor(max_workers=XT_PREDICT_WORKERS) as pool:
+            answers = list(pool.map(ask, batches))
         shared = _clm_numbers(context)
-        slots, dropped, extra, counted = {}, 0, [], {"agree": 0, "differ": 0, "refused": 0}
-        for pred in (answer.get("predictions") or []) if isinstance(answer, dict) else []:
-            if not isinstance(pred, dict) or pred.get("id") not in by_id:
-                continue
-            cell = by_id[pred["id"]]
-            checked = xt_planning.check_prediction(prep, cell, pred, settings, view.get("_scenario"))
-            if checked is None:
-                continue
-            allowed = _clm_numbers(payload_by_id[pred["id"]]) | shared | _clm_numbers(
-                {k: checked.get(k) for k in ("target", "hire", "coverage", "training_hours", "new_trainees")})
-            kept, lost = _clm_vet_reasons([pred.get("reasoning")], allowed, 1)
-            dropped += lost
-            checked["reasoning"] = kept[0] if kept else None
-            checked["label"] = _xt_ai_label(checked)
-            counted["refused" if checked.get("refused") else "agree" if checked.get("agrees") else "differ"] += 1
-            slots["ai:" + cell["id"]] = render_template("_xt_model_llm.html", part="ai_cell", item=checked)
-            if cell["id"] in change_ids:
-                slots["aiwhy:" + cell["id"]] = render_template("_xt_model_llm.html", part="ai_why",
-                                                                item=checked, cell=cell)
-            elif not checked.get("agrees"):
-                extra.append((cell, checked))
-        slots["ai-summary"] = render_template("_xt_model_llm.html", part="ai_summary", counted=counted,
-                                              extra=extra, dropped=dropped, model_id=bedrock_client.model_id())
+        to_save, statuses, dropped = [], [], 0
+        for batch, (answer, status) in zip(batches, answers):
+            statuses.append(status)
+            for pred in (answer.get("predictions") or []) if isinstance(answer, dict) else []:
+                if not isinstance(pred, dict) or pred.get("id") not in batch:
+                    continue
+                cell = cells[pred["id"]]
+                checked = xt_planning.check_prediction(prep, cell, pred, settings, view.get("_scenario"))
+                if checked is None:
+                    continue
+                allowed = _clm_numbers(items[pred["id"]]) | shared | _clm_numbers(
+                    {k: checked.get(k) for k in ("target", "hire", "coverage", "training_hours", "new_trainees")})
+                kept, lost = _clm_vet_reasons([pred.get("reasoning")], allowed, 1)
+                dropped += lost
+                checked["reasoning"] = kept[0] if kept else None
+                checked["dropped"] = lost
+                checked["label"] = _xt_ai_label(checked)
+                to_save.append({"cell_id": pred["id"], "item_hash": hashes[pred["id"]],
+                                "prediction": pred, "checked": checked})
+        if to_save:
+            db.save_ai_predictions(key, to_save, bedrock_client.model_id())
+        left = len(pending) - len(to_save)
+        if not to_save:
+            bad = next((x for x in statuses if x not in ("ok", "cached")), "error")
+            return jsonify({"status": bad, "note": CLM_LLM_UNAVAILABLE.get(bad, "unavailable"),
+                            "stored": 0, "pending": left})
+        return jsonify({"status": "ok", "stored": len(to_save), "pending": left, "dropped": dropped})
     except Exception:
         application.logger.exception("Standards prediction failed")
-        return jsonify({"status": "error", "note": CLM_LLM_UNAVAILABLE["error"], "slots": {}})
-    return jsonify({"status": status, "slots": slots, "dropped": dropped, "counted": counted})
+        return jsonify({"status": "error", "note": CLM_LLM_UNAVAILABLE["error"], "stored": 0, "pending": 0})
 
 
 def _xt_ai_label(p):
@@ -6120,6 +6228,77 @@ def _xt_ai_label(p):
     return {"keep": f"Keep {t}", "hold": f"Hold {t}", "increase": f"Increase to {t}",
             "decrease": f"Decrease to {t}", "switch": f"Switch to {src} · {t}",
             "hire": f"Hire {p.get('hire') or '?'}", "remove": "Remove standard"}[a]
+
+
+# The AI's actions, as the grid's verdict classes (the same colours).
+XT_AI_CLASS = {"keep": "keep", "hold": "hold", "increase": "increase", "decrease": "decrease",
+               "switch": "switch", "hire": "hire", "remove": "home_only"}
+
+
+def _xt_attach_ai(view, scenario="general"):
+    """Put the model's stored recommendation on each standard, and make it
+    the recommendation the page leads with. The replay's verdict stays on
+    the cell as the check beside it. A refused pick, or none yet, leaves
+    the replay's in front, and the page says which it is showing."""
+    view["ai"] = {"enabled": bool(view.get("llm_enabled")), "pending": 0, "have": 0, "refused": 0}
+    result = view.get("result")
+    if not view["ai"]["enabled"] or not result:
+        return
+    context, items = _xt_predict_payload(view)
+    stored = db.get_ai_predictions(_xt_ai_context_key(view, scenario))
+    for cell in result["cells"].values():
+        item = items.get(cell["id"])
+        if item is None:
+            continue
+        row = stored.get(cell["id"])
+        if row and row.get("checked"):
+            cell["ai"] = row["checked"]
+            cell["ai"]["model_id"] = row.get("model_id")
+            cell["ai"]["at"] = (row.get("created_at") or "")[:16].replace("T", " ")
+            view["ai"]["have"] += 1
+            if row["checked"].get("refused"):
+                view["ai"]["refused"] += 1
+        if not row or row.get("item_hash") != _xt_item_hash(context, item):
+            cell["ai_stale"] = bool(row)
+            view["ai"]["pending"] += 1
+    for cell in result["cells"].values():
+        ai = cell.get("ai")
+        cell["ai_leads"] = bool(ai and not ai.get("refused"))
+        cell["shown_verdict"] = XT_AI_CLASS.get(ai["action"], cell["verdict"]) if cell["ai_leads"] else cell["verdict"]
+        cell["replay_line"] = cell.get("line")
+        if cell["ai_leads"]:
+            confidence = f" · {round(ai['confidence'] * 100)}% sure" if ai.get("confidence") is not None else ""
+            cell["line"] = f"AI: {ai['label']}{confidence}"
+            cell["headline"] = _xt_ai_headline(cell)
+    # The changes the page argues for are the AI's where it leads.
+    changes = []
+    for cell in result["cells"].values():
+        if cell.get("ai_leads"):
+            if cell["ai"]["action"] not in ("keep", "hold") or cell["ai"].get("target") != cell["target"]:
+                changes.append(cell)
+        elif cell in result["changes"]:
+            changes.append(cell)
+    order = {"home_only": 0, "hire": 1, "increase": 2, "fix_rate": 3, "switch": 4, "decrease": 5, "hold": 6, "keep": 7}
+    changes.sort(key=lambda c: (order.get(c.get("shown_verdict") or c["verdict"], 8), c["process"]))
+    for cell in changes:
+        cell.setdefault("headline", _xt_change_headline(cell))
+    view["changes"] = changes
+
+
+def _xt_ai_headline(cell):
+    ai = cell["ai"]
+    sources = " + ".join(cell.get("sources") or []) or "no source"
+    a, t = ai["action"], ai.get("target")
+    if a == "remove":
+        return (f"Remove the {sources} → {cell['process']} standard" if cell.get("sources")
+                else f"{cell['process']}: no cross-training standard")
+    if a == "hire":
+        return f"Keep {sources} → {cell['process']} at {t}, and hire {ai.get('hire') or '?'} veterans into {cell['owner']}"
+    if a == "switch":
+        return f"Switch {cell['process']} to {ai.get('source')}: {cell['target']} → {t}"
+    if a in ("keep", "hold"):
+        return f"{'Hold' if a == 'hold' else 'Keep'} {sources} → {cell['process']} at {t}"
+    return f"{a.capitalize()} {sources} → {cell['process']}: {cell['target']} → {t}"
 
 
 @application.route("/ld-management/cross-training/model/policies", methods=["POST"])
@@ -6190,57 +6369,52 @@ def xt_policies_save():
     return back
 
 
-@application.route("/ld-management/cross-training/model/answer", methods=["POST"])
-def xt_answer_save():
-    """A manager's answer to one of the model's questions, or forgetting
-    one. Answers that can be applied are: an owner, a lending order, a
-    renamed or removed policy, a season. All are kept as site context for
-    the language model."""
-    login_id = _require_login()
-    if not login_id:
-        return redirect(url_for("login"))
-    if not _can_manage_xt_definitions(login_id, _effective_role()):
-        return _deny("Only admins, trainers, learning managers, and Senior Operations Managers can answer these.")
-    back = redirect(url_for("cross_training", tab="model", mview="config") + "#xs-questions")
-    qid = (request.form.get("qid") or "").strip()[:200]
+XT_QUESTION_KINDS = ("owner", "policy", "priority", "rate", "thin", "season", "name")
+
+
+def _xt_forget_answer(qid, login_id):
+    """Forget one answer, and undo what it set where it set something of
+    its own (an owner, a lending order, a linked process name)."""
     kind, _, subject = qid.partition(":")
-    if kind not in ("owner", "policy", "priority", "rate", "thin", "season") or not subject:
-        flash("That question is no longer asked.", "warning")
-        return back
     answers = _json_setting("xt_answers")
-    if request.form.get("action") == "forget":
-        gone = answers.pop(qid, None)
-        db.set_app_setting("xt_answers", json.dumps(answers), updated_by=login_id)
-        # Undo what the answer set, where it set something of its own.
-        if gone and kind == "owner":
-            owners = _json_setting("xt_process_owners")
-            owners.pop(gone.get("process") or subject, None)
-            db.set_app_setting("xt_process_owners", json.dumps(owners), updated_by=login_id)
-        if gone and kind == "priority":
-            order = _json_setting("xt_lend_priority")
-            order.pop(subject, None)
-            db.set_app_setting("xt_lend_priority", json.dumps(order), updated_by=login_id)
-        _XT_PREP_CACHE.clear()
-        flash("Answer forgotten; the question will be asked again if it still applies.", "success")
-        return back
-    value = (request.form.get("value") or "").strip()[:200]
-    note = (request.form.get("note") or "").strip()[:1000]
-    question = (request.form.get("question") or "").strip()[:400]
+    gone = answers.pop(qid, None)
+    db.set_app_setting("xt_answers", json.dumps(answers), updated_by=login_id)
+    for owned_kind, key, item in (("owner", "xt_process_owners", (gone or {}).get("process") or subject),
+                                  ("priority", "xt_lend_priority", subject),
+                                  ("name", "xt_process_aliases", subject)):
+        if gone and kind == owned_kind:
+            store = _json_setting(key)
+            store.pop(item, None)
+            db.set_app_setting(key, json.dumps(store), updated_by=login_id)
+    return bool(gone)
+
+
+def _xt_apply_answer(qid, value, note, question, login_id, process=None):
+    """Store one answer and apply what it can change. Returns None, or
+    the reason it could not be taken."""
+    kind, _, subject = qid.partition(":")
+    if kind not in XT_QUESTION_KINDS or not subject:
+        return "that question is no longer asked"
+    value, note = (value or "").strip()[:200], (note or "").strip()[:1000]
     if not value and not note:
-        flash("Choose an answer or write one.", "warning")
-        return back
-    record = {"value": value, "note": note or None, "question": question, "by": login_id, "at": db._now()}
+        return None
+    record = {"value": value, "note": note or None, "question": (question or "").strip()[:400],
+              "by": login_id, "at": db._now()}
     if kind == "owner":
         owners = _json_setting("xt_process_owners")
-        process = (request.form.get("process") or subject).strip()[:120]
+        process = (process or subject).strip()[:120]
         owners[process] = value
         record["process"] = process
         db.set_app_setting("xt_process_owners", json.dumps(owners), updated_by=login_id)
     elif kind == "priority":
         order = _json_setting("xt_lend_priority")
-        order[subject] = [value.strip().lower()]
+        order[subject] = [value.lower()]
         db.set_app_setting("xt_lend_priority", json.dumps(order), updated_by=login_id)
-    elif kind == "policy":
+    elif kind == "name" and value and value != "__none__":
+        aliases = _json_setting("xt_process_aliases")
+        aliases[subject] = value
+        db.set_app_setting("xt_process_aliases", json.dumps(aliases), updated_by=login_id)
+    elif kind == "policy" and value:
         text = db.get_app_setting("xt_staffing_policies")
         text = xt_planning.DEFAULT_POLICIES if text is None else text
         lines = []
@@ -6256,16 +6430,201 @@ def xt_answer_save():
         line = note or value
         seasons, bad = xt_planning.parse_seasons(line)
         if bad or not seasons:
-            flash("Write the season as 'Prime Day = 07-08 to 07-12' (add 'protect' to hold pools before it).", "warning")
-            return back
+            return "write the season as 'Prime Day = 07-08 to 07-12' (add 'protect' to hold pools before it)"
         current = db.get_app_setting("xt_seasons")
         current = xt_planning.DEFAULT_SEASONS if current is None else current
         db.set_app_setting("xt_seasons", (current + "\n" + line).strip(), updated_by=login_id)
+    answers = _json_setting("xt_answers")
     answers[qid] = record
     db.set_app_setting("xt_answers", json.dumps(answers), updated_by=login_id)
+    return None
+
+
+@application.route("/ld-management/cross-training/model/answer", methods=["POST"])
+def xt_answer_save():
+    """One answer, or forgetting one. The Configuration tab saves all its
+    answers at once through xt_config_save_all; this stays for a single
+    answer posted on its own."""
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if not _can_manage_xt_definitions(login_id, _effective_role()):
+        return _deny("Only admins, trainers, learning managers, and Senior Operations Managers can answer these.")
+    back = redirect(url_for("cross_training", tab="model", mview="config") + "#xs-questions")
+    qid = (request.form.get("qid") or "").strip()[:200]
+    if qid.partition(":")[0] not in XT_QUESTION_KINDS or not qid.partition(":")[2]:
+        flash("That question is no longer asked.", "warning")
+        return back
+    if request.form.get("action") == "forget":
+        _xt_forget_answer(qid, login_id)
+        _XT_PREP_CACHE.clear()
+        flash("Answer forgotten; the question will be asked again if it still applies.", "success")
+        return back
+    if not (request.form.get("value") or "").strip() and not (request.form.get("note") or "").strip():
+        flash("Choose an answer or write one.", "warning")
+        return back
+    problem = _xt_apply_answer(qid, request.form.get("value"), request.form.get("note"),
+                               request.form.get("question"), login_id, request.form.get("process"))
     _XT_PREP_CACHE.clear()
-    flash("Thanks — answer saved and in use.", "success")
+    if problem:
+        flash(problem[0].upper() + problem[1:] + ".", "warning")
+    else:
+        flash("Thanks — answer saved and in use.", "success")
     return back
+
+
+XT_EVAL_FIELDS = (("coverage_bar", "xt_eval_coverage_bar", 50, 100, "Coverage bar"),
+                  ("absence_pct", "xt_eval_absence_pct", 0, 60, "Absence"),
+                  ("window_weeks", "xt_eval_window_weeks", 2, 52, "Default window"),
+                  ("protect_weeks", "xt_protect_weeks", 0, 26, "Weeks protected before a season"),
+                  ("min_shifts", "xt_min_shifts", 1, 60, "Fewest shifts to move a target"),
+                  ("default_train_hours", "xt_default_train_hours", 1, 400, "Training hours a person"))
+
+
+def _xt_apply_eval_settings(form, login_id):
+    """The evaluation settings in a form. Each field is checked on its
+    own: a bad one is reported and skipped, the rest are saved. Only a
+    value that differs from the stored one counts as a change.
+    Returns (changed labels, problems)."""
+    changed, problems = [], []
+    for field, key, low, high, label in XT_EVAL_FIELDS:
+        raw = (form.get(field) or "").strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except ValueError:
+            problems.append(f"{label} must be a number")
+            continue
+        if not low <= value <= high:
+            problems.append(f"{label} must be between {low} and {high}")
+            continue
+        if db._as_number(db.get_app_setting(key)) != value:
+            db.set_app_setting(key, value, updated_by=login_id)
+            changed.append(label.lower())
+    for field, key, parse, default, label in (
+            ("policies", "xt_staffing_policies", xt_planning.parse_policies, xt_planning.DEFAULT_POLICIES,
+             "staffing policies"),
+            ("seasons", "xt_seasons", xt_planning.parse_seasons, xt_planning.DEFAULT_SEASONS, "seasons")):
+        if field not in form:
+            continue
+        text = (form.get(field) or "").strip()
+        _parsed, bad = parse(text)
+        if bad:
+            problems.append(f"could not read {len(bad)} {label} line(s): " + "; ".join(bad[:3])
+                            + (" — policies look like 'SPP = Pack Singles' or 'Rebin = home'" if field == "policies"
+                               else " — seasons look like 'Peak = 11-20 to 01-03 protect'"))
+            continue
+        current = db.get_app_setting(key)
+        if (default if current is None else current).strip() != text:
+            db.set_app_setting(key, text, updated_by=login_id)
+            changed.append(label)
+    if form.get("function_map") is not None:
+        mapping = {}
+        for line in form.get("function_map").splitlines():
+            if "=" in line:
+                function, _, process = line.partition("=")
+                if function.strip() and process.strip():
+                    mapping[function.strip()] = process.strip()
+        if mapping != db.get_function_process_map():
+            db.set_app_setting("xt_function_process_map", json.dumps(mapping), updated_by=login_id)
+            changed.append("FCLM function map")
+    return changed, problems
+
+
+def _xt_apply_policy_rows(form, login_id):
+    """The staffing policies as edited rows: each row's name, whether it
+    is a process or a whole department, who may staff it (home team only,
+    or the departments listed), and whether to remove it. Blank new rows
+    are ignored. Returns (changed, problems)."""
+    if form.get("policy_rows") is None:
+        return False, []
+    lines, problems = [], []
+    for i in range(int(form.get("policy_rows") or 0)):
+        name = (form.get(f"policy_name_{i}") or "").strip()[:120]
+        if not name or form.get(f"policy_remove_{i}"):
+            continue
+        if "=" in name or "," in name:
+            problems.append(f"a policy name cannot contain '=' or ',' ({name})")
+            continue
+        kind = "dept" if form.get(f"policy_kind_{i}") == "dept" else "process"
+        allowed = [] if form.get(f"policy_home_{i}") == "1" else [
+            d.strip()[:120] for d in (form.get(f"policy_allowed_{i}") or "").split(",") if d.strip()]
+        if form.get(f"policy_home_{i}") != "1" and not allowed:
+            problems.append(f"say who may staff {name}, or tick 'home team only'")
+            continue
+        lines.append(xt_planning.format_policy(kind, name, allowed))
+    text = "\n".join(lines)
+    current = db.get_app_setting("xt_staffing_policies")
+    current = xt_planning.DEFAULT_POLICIES if current is None else current
+    if [ln.strip() for ln in current.splitlines() if ln.strip()] == lines:
+        return False, problems
+    db.set_app_setting("xt_staffing_policies", text, updated_by=login_id)
+    return True, problems
+
+
+@application.route("/ld-management/cross-training/model/configuration", methods=["POST"])
+def xt_config_save_all():
+    """Everything on the Configuration tab at once — answers, settings,
+    staffing policies, site notes, and what to forget or remove — so a
+    manager makes every change they want and saves once, with one reload,
+    instead of one form and one reload per change. A field that cannot be
+    taken is reported and skipped; the rest are saved."""
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if not _can_manage_xt_definitions(login_id, _effective_role()):
+        return _deny("Only admins, trainers, learning managers, and Senior Operations Managers can change this.")
+    f = request.form
+    done, problems = [], []
+    changed, bad = _xt_apply_eval_settings(f, login_id)
+    done += changed
+    problems += bad
+    policies_changed, bad = _xt_apply_policy_rows(f, login_id)
+    if policies_changed:
+        done.append("staffing policies")
+    problems += bad
+    answered = 0
+    for key in f:
+        if not key.startswith("answer__"):
+            continue
+        qid = key[len("answer__"):]
+        if not (f.get(key) or "").strip() and not (f.get("note__" + qid) or "").strip():
+            continue
+        problem = _xt_apply_answer(qid, f.get(key), f.get("note__" + qid), f.get("question__" + qid), login_id)
+        if problem:
+            problems.append(problem)
+        else:
+            answered += 1
+    if answered:
+        done.append(f"{answered} answer{'s' if answered != 1 else ''}")
+    forgotten = sum(1 for qid in f.getlist("forget") if _xt_forget_answer(qid[:200], login_id))
+    if forgotten:
+        done.append(f"{forgotten} answer{'s' if forgotten != 1 else ''} forgotten")
+    if f.get("notes") is not None and (f.get("notes") or "").strip() != (db.get_site_notes() or "").strip():
+        db.set_site_notes(f.get("notes"), login_id)
+        done.append("site notes")
+    rules = [int(x) for x in f.getlist("delete_rule") if x.isdigit()]
+    for rule_id in rules:
+        db.delete_lend_rule(rule_id)
+    if rules:
+        done.append(f"{len(rules)} lending rule{'s' if len(rules) != 1 else ''} removed")
+    notes = [int(x) for x in f.getlist("delete_feedback") if x.isdigit()]
+    for feedback_id in notes:
+        db.delete_feedback(feedback_id)
+    if notes:
+        done.append(f"{len(notes)} piece{'s' if len(notes) != 1 else ''} of feedback removed")
+    _XT_PREP_CACHE.clear()
+    if done:
+        flash("Saved: " + ", ".join(done) + ".", "success")
+    elif not problems:
+        flash("Nothing had changed.", "info")
+    if problems:
+        flash("Not saved: " + "; ".join(problems) + ".", "warning")
+    args = {"tab": "model", "mview": "config"}
+    if f.get("sample") == "1":
+        args["sample"] = "1"
+    return redirect(url_for("cross_training", **args))
 
 
 @application.route("/ld-management/cross-training/model/standard")
@@ -6287,8 +6646,9 @@ def xt_standard_detail():
         flash("That standard is not in the current evaluation (filters, window or data may have changed).", "warning")
         return redirect(url_for("cross_training", tab="model"))
     cell.setdefault("headline", _xt_change_headline(cell))
+    view["_detail"] = cell["id"]
     paths = [p for p in _xt_paths_with_sources(request.args.get("scenario") or "general")
-             if f"{_xt_process_target(p.get('process'))}|{p['shift']}" == cell_id]
+             if f"{_xt_cell_key(p.get('process'), view['settings'].get('process_aliases'))}|{p['shift']}" == cell_id]
     return render_template("xt_standard_detail.html", v=view, c=cell, paths=paths, shifts=db.SHIFTS,
                            can_manage_xt=True, scenario=request.args.get("scenario") or "general")
 
@@ -6445,44 +6805,11 @@ def xt_eval_config_save():
     if not _can_manage_xt_definitions(login_id, _effective_role()):
         return _deny("Only admins, trainers, learning managers, and Senior Operations Managers "
                      "can change the evaluation settings.")
-    for field, key, low, high in (("coverage_bar", "xt_eval_coverage_bar", 50, 100),
-                                  ("absence_pct", "xt_eval_absence_pct", 0, 60),
-                                  ("window_weeks", "xt_eval_window_weeks", 2, 52),
-                                  ("protect_weeks", "xt_protect_weeks", 0, 26),
-                                  ("min_shifts", "xt_min_shifts", 1, 60),
-                                  ("default_train_hours", "xt_default_train_hours", 1, 400)):
-        raw = (request.form.get(field) or "").strip()
-        if not raw:
-            continue
-        try:
-            value = float(raw)
-        except ValueError:
-            flash(f"{field.replace('_', ' ').capitalize()} must be a number.", "warning")
-            return redirect(url_for("cross_training", tab="model"))
-        if not low <= value <= high:
-            flash(f"{field.replace('_', ' ').capitalize()} must be between {low} and {high}.", "warning")
-            return redirect(url_for("cross_training", tab="model"))
-        db.set_app_setting(key, value, updated_by=login_id)
-    for field, key, parse in (("policies", "xt_staffing_policies", xt_planning.parse_policies),
-                              ("seasons", "xt_seasons", xt_planning.parse_seasons)):
-        if field not in request.form:
-            continue
-        text = (request.form.get(field) or "").strip()
-        _parsed, bad = parse(text)
-        if bad:
-            flash(f"Could not read {len(bad)} {field} line(s): " + "; ".join(bad[:3])
-                  + (". Policies look like 'SPP = Pack Singles' or 'Rebin = home'." if field == "policies"
-                     else ". Seasons look like 'Peak = 11-20 to 01-03 protect'."), "warning")
-            return redirect(url_for("cross_training", tab="model"))
-        db.set_app_setting(key, text, updated_by=login_id)
-    mapping = {}
-    for line in (request.form.get("function_map") or "").splitlines():
-        if "=" in line:
-            function, _, process = line.partition("=")
-            if function.strip() and process.strip():
-                mapping[function.strip()] = process.strip()
-    if request.form.get("function_map") is not None:
-        db.set_app_setting("xt_function_process_map", json.dumps(mapping), updated_by=login_id)
+    changed, problems = _xt_apply_eval_settings(request.form, login_id)
+    if problems:
+        _XT_PREP_CACHE.clear()
+        flash(problems[0][0].upper() + problems[0][1:] + ".", "warning")
+        return redirect(url_for("cross_training", tab="model"))
     _XT_PREP_CACHE.clear()
     flash("Evaluation settings saved.", "success")
     return redirect(url_for("cross_training", tab="model"))
@@ -7649,7 +7976,7 @@ def _floor_match_lines():
             for path in paths for scheme in ("https", "http")]
 
 
-FLOOR_READER_RELEASE = "1.3.0"
+FLOOR_READER_RELEASE = "1.4.0"
 
 
 def _floor_reader_version():
@@ -7990,7 +8317,12 @@ def fclm_sync_day():
         "process_ids": [str(x)[:20] for x in (i.get("process_ids") or [])[:60] if str(x).isdigit()],
     } for i in ppr if isinstance(i, dict)]
     failed = [_floor_text(f, 60) for f in (payload.get("failed") or [])[:60]]
-    result = db.record_fclm_day(day.isoformat(), clean_rows, clean_ppr, failed, taken_by=login_id,
+    span = payload.get("span") if payload.get("span") in ("intraday", "day") else "intraday"
+    spans = [{"span": _floor_text(x.get("span"), 20), "start": _floor_text(x.get("start"), 10)}
+             for x in (payload.get("spans") or [])[:100] if isinstance(x, dict)
+             and re.match(r"^\d{4}-\d{2}-\d{2}$", str(x.get("start") or ""))]
+    result = db.record_fclm_day(day.isoformat(), clean_rows, clean_ppr, failed, taken_by=login_id, span=span,
+                                spans=spans,
                                 timing=_fclm_timing(payload.get("timing")),
                                 skipped=[_floor_text(x, 60) for x in (payload.get("skipped") or [])[:60]])
     # Trained status follows the history it is derived from: rebuilt as

@@ -11,34 +11,32 @@
     and the day plan at once.</p>
 </div>
 
+{% if can_manage_xt %}<form method="POST" action="{{ url_for('xt_config_save_all') }}" id="xs-config-form" class="xs-config-form">
+{% if v.sample %}<input type="hidden" name="sample" value="1">{% endif %}{% endif %}
 <section class="xs-card xs-questions" id="xs-questions">
   <h3>Questions{% if v.questions %} <span class="xs-count">{{ v.questions | length }}</span>{% endif %}</h3>
   {% if v.sample %}
   <p class="xs-sub">Questions are off on sample data — an answer would teach the real site about an invented one.</p>
   {% elif v.questions %}
-  <p class="xs-sub">Gaps the arithmetic can see but cannot close by itself. Each answer is applied where it can be and
-    handed to the AI as context for its predictions and explanations.</p>
+  <p class="xs-sub">Gaps the arithmetic can see but cannot close by itself. Answer as many as you like — leave the rest
+    blank — and save once at the bottom. Each answer is applied where it can be and given to the AI as fact about the site.</p>
   <ol class="xs-q-list">
     {% for q in v.questions %}
     <li class="xs-q">
-      <form method="POST" action="{{ url_for('xt_answer_save') }}">
-        <input type="hidden" name="qid" value="{{ q.id }}">
-        <input type="hidden" name="question" value="{{ q.text }}">
-        <p class="xs-q-text"><strong>{{ q.text }}</strong></p>
-        <p class="xs-q-why">{{ q.why }}</p>
-        <div class="xs-q-answer">
-          {% if q.options %}
-          <label class="xs-q-field"><span class="sr-only">Answer</span>
-            <select name="value"><option value="">Choose…</option>
-              {% for value, label in q.options %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
-          {% endif %}
-          {% if q.free or not q.options %}
-          <label class="xs-q-field xs-q-note"><span class="sr-only">In your words</span>
-            <input type="text" name="note" maxlength="1000" placeholder="{{ 'Prime Day = 07-08 to 07-12 protect' if q.kind == 'season' else 'In your words (optional)' }}"></label>
-          {% endif %}
-          <button class="btn btn-gold btn-sm" type="submit">Answer</button>
-        </div>
-      </form>
+      <input type="hidden" name="question__{{ q.id }}" value="{{ q.text }}">
+      <p class="xs-q-text"><strong>{{ q.text }}</strong></p>
+      <p class="xs-q-why">{{ q.why }}</p>
+      <div class="xs-q-answer">
+        {% if q.options %}
+        <label class="xs-q-field"><span class="sr-only">Answer</span>
+          <select name="answer__{{ q.id }}"><option value="">Choose…</option>
+            {% for value, label in q.options %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
+        {% else %}<input type="hidden" name="answer__{{ q.id }}" value="">{% endif %}
+        {% if q.free or not q.options %}
+        <label class="xs-q-field xs-q-note"><span class="sr-only">In your words</span>
+          <input type="text" name="note__{{ q.id }}" maxlength="1000" placeholder="{{ 'Prime Day = 07-08 to 07-12 protect' if q.kind == 'season' else 'In your words (optional)' }}"></label>
+        {% endif %}
+      </div>
     </li>
     {% endfor %}
   </ol>
@@ -51,9 +49,7 @@
       {% for qid, a in v.answers.items() %}
       <li><span>{{ a.question or qid }}</span> — <strong>{{ a.value or '' }}</strong>{% if a.note %} “{{ a.note }}”{% endif %}
         <span class="xm-dim">{{ (a.at or '')[:10] }}{% if a.by %} · {{ a.by }}{% endif %}</span>
-        <form method="POST" action="{{ url_for('xt_answer_save') }}" class="xs-inline">
-          <input type="hidden" name="qid" value="{{ qid }}"><input type="hidden" name="action" value="forget">
-          <button class="btn btn-ghost btn-sm" type="submit">Forget</button></form></li>
+        {% if can_manage_xt %}<label class="xs-check"><input type="checkbox" name="forget" value="{{ qid }}"> forget</label>{% endif %}</li>
       {% endfor %}
     </ul>
   </details>
@@ -63,18 +59,52 @@
 {% include "_xt_config_settings.html" %}
 {% include "_xt_policies.html" %}
 
-{% if v.settings.owner_overrides or v.settings.lend_priority %}
+{% if v.settings.owner_overrides or v.settings.lend_priority or v.settings.process_aliases %}
 <section class="xs-card" id="xs-answers-applied">
   <h3>Set by your answers</h3>
   <ul class="xs-applied">
     {% for process, dept in v.settings.owner_overrides.items() %}<li><strong>{{ process }}</strong> is owned by {{ dept }}.</li>{% endfor %}
+    {% for name, fclm in v.settings.process_aliases.items() %}<li>The standards' <strong>{{ name }}</strong> is {{ fclm }} in FCLM.</li>{% endfor %}
     {% for key, order in v.settings.lend_priority.items() %}<li>When {{ key.split('|')[0] }} cannot spare enough on {{ key.split('|')[1] }}s, <strong>{{ order | join(', ') }}</strong> comes first.</li>{% endfor %}
   </ul>
-  <p class="xm-dim">Forget the answer under Questions → Answered to undo one.</p>
+  <p class="xm-dim">Tick "forget" on the answer under Questions → Answered to undo one.</p>
 </section>
 {% endif %}
 
 {% include "_xt_learning.html" %}
+
+{% if can_manage_xt %}
+<div class="xs-savebar">
+  <span id="xs-unsaved" class="xm-dim" aria-live="polite">No changes yet.</span>
+  <button class="btn btn-gold" type="submit">Save all changes</button>
+</div>
+</form>
+<script>
+(function () {
+  // One save for the whole tab: count what has changed, and warn before
+  // leaving with changes unsaved.
+  var form = document.getElementById('xs-config-form');
+  var note = document.getElementById('xs-unsaved');
+  if (!form) return;
+  var start = new FormData(form), dirty = false;
+  function changed() {
+    var now = new FormData(form), n = 0, seen = {};
+    function key(fd) { var out = {}; fd.forEach(function (v, k) { out[k] = (out[k] || []).concat([v]); }); return out; }
+    var a = key(start), b = key(now);
+    Object.keys(a).concat(Object.keys(b)).forEach(function (k) {
+      if (seen[k]) return; seen[k] = true;
+      if ((a[k] || []).join('\u0001') !== (b[k] || []).join('\u0001')) n += 1;
+    });
+    dirty = n > 0;
+    note.textContent = n ? n + ' change' + (n === 1 ? '' : 's') + ' not saved yet' : 'No changes yet.';
+  }
+  form.addEventListener('input', changed);
+  form.addEventListener('change', changed);
+  form.addEventListener('submit', function () { dirty = false; });
+  window.addEventListener('beforeunload', function (e) { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+})();
+</script>
+{% endif %}
 
 <p class="xs-sub">The FCLM sync — what is read, how far back, management areas — is set on
   <a href="{{ url_for('ld_settings', tab='data') }}#fclm-sync">L&amp;D Settings → Data Upload</a>.</p>
