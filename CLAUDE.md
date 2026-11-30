@@ -110,7 +110,13 @@ are pruned; and an import that would remove more than `PRUNE_SHARE_LIMIT`
 of a section above `PRUNE_FLOOR` rows is treated as the wrong file, loaded
 without pruning, and says so. Every removal is reported in the upload's own
 message — this is the only place the app deletes data on its own, and it is
-never silent.
+never silent. **Anything that deletes `tracked_items` goes through `_release_items`
+first.** Escalation tickets and record escalations reference those rows,
+and both engines enforce the reference. A safety upload once failed on
+Postgres because the prune hit a ticketed record. Ticket records are
+copied onto the ticket and detached (`snap_*`, `removed_at`); record
+escalations on rows that left are closed with them, and counted in the
+message.
 
 `xt_hours` and the IR tables are full-replace instead. **`xt_hours` has
 one writer: `rebuild_hours_from_fclm`.** The LDMT Hours on Function

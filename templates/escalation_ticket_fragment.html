@@ -67,7 +67,7 @@
           <td style="padding:5px 6px; border-bottom:1px solid var(--line);">{{ r.full_name or r.employee_login or '—' }}</td>
           <td style="padding:5px 6px; border-bottom:1px solid var(--line);" class="mono">{{ r.fc or '—' }}</td>
           <td style="padding:5px 6px; border-bottom:1px solid var(--line);">{{ r.subcategory or '—' }}</td>
-          <td style="padding:5px 6px; border-bottom:1px solid var(--line);">{{ r.status }}</td>
+          <td style="padding:5px 6px; border-bottom:1px solid var(--line);">{{ r.status }}{% if r.removed_at %} <span style="color:var(--text-lo);">· no longer in the data since {{ r.removed_at[:10] }}</span>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>

@@ -10336,6 +10336,14 @@ def data_upload():
                 message += (f" Removed {removed} record(s) this file no longer "
                             f"contains — people who have left, or moved out of "
                             f"the scope it covers.")
+            kept = result.get("ticket_records_kept", 0) if isinstance(result, dict) else 0
+            closed = result.get("escalations_closed", 0) if isinstance(result, dict) else 0
+            if kept:
+                message += (f" {kept} of them were on escalation tickets; the tickets keep them "
+                            f"as they were, marked as no longer in the data.")
+            if closed:
+                message += (f" {closed} record escalation(s) on them closed with them: "
+                            f"there is nothing left to chase.")
             if held_back:
                 # The import still happened; only the removal was refused.
                 # Said as a warning, because a file that would empty half

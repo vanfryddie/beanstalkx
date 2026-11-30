@@ -2583,6 +2583,15 @@ def init_db():
             ("user_roles", "title", "TEXT"),
             ("user_roles", "activated_at", "TEXT"),
             ("escalation_tickets", "phase", "INTEGER DEFAULT 1"),
+            # A ticket's record as it was when it left the data (see
+            # _release_items): the ticket outlives the export it came from.
+            ("escalation_ticket_records", "snap_employee_login", "TEXT"),
+            ("escalation_ticket_records", "snap_full_name", "TEXT"),
+            ("escalation_ticket_records", "snap_fc", "TEXT"),
+            ("escalation_ticket_records", "snap_subcategory", "TEXT"),
+            ("escalation_ticket_records", "snap_status", "TEXT"),
+            ("escalation_ticket_records", "snap_due_date", "TEXT"),
+            ("escalation_ticket_records", "removed_at", "TEXT"),
             ("escalation_tickets", "concerning_manager", "TEXT"),
             ("escalation_tickets", "due_date", "TEXT"),
             ("ir_dashboard", "shift_pattern", "TEXT"),
@@ -2781,6 +2790,10 @@ def _dedupe_tracked_items(conn):
                     "UPDATE record_escalations SET tracked_item_id=? WHERE tracked_item_id=?",
                     (keep_id, dupe_id),
                 )
+            # A ticket's link moves to the survivor: same person, same
+            # topic, the record the ticket is about.
+            conn.execute("UPDATE escalation_ticket_records SET tracked_item_id=? WHERE tracked_item_id=?",
+                         (keep_id, dupe_id))
             conn.execute("DELETE FROM tracked_items WHERE id=?", (dupe_id,))
 
 
@@ -2853,9 +2866,50 @@ def _prune_items_not_in_upload(cur, section, batch, fcs):
             and stale / in_scope > PRUNE_SHARE_LIMIT):
         return {"removed": 0, "held_back": stale}
 
+    released = _release_items(cur, where, params)
     cur.execute("DELETE FROM tracked_items WHERE " + where, params)
     removed = cur.rowcount
-    return {"removed": removed if removed and removed > 0 else 0, "held_back": 0}
+    return {"removed": removed if removed and removed > 0 else 0, "held_back": 0, **released}
+
+
+def _release_items(cur, where, params):
+    """Let go of everything that points at the tracked_items about to be
+    deleted (`where`/`params` select them), so the delete can happen.
+
+    The incident: a safety upload on Postgres, which enforces the
+    reference, failed outright — "violates foreign key constraint
+    escalation_ticket_records_tracked_item_id_fkey" — because the prune
+    tried to delete a record an escalation ticket was raised about.
+    SQLite enforces it too (PRAGMA foreign_keys), but no test had ever
+    pruned a record on a ticket.
+
+    Two kinds of reference, two answers:
+    - A ticket is a durable conversation with a manager, and its records
+      are the evidence. Each is copied onto the ticket as it stood and
+      detached, so the ticket still shows who, where, what and the status
+      it had, marked as no longer in the data.
+    - A record escalation chases one person's overdue record. Once the
+      person has left the export there is nothing left to chase, so it
+      goes with the record — and is counted, because the upload reports
+      every removal.
+    Returns the counts for the upload's message."""
+    ids = "SELECT id FROM tracked_items WHERE " + where
+    snap = lambda col: (f"(SELECT t.{col} FROM tracked_items t "
+                        f"WHERE t.id = escalation_ticket_records.tracked_item_id)")
+    # Every SET expression reads the row as it was before the update, in
+    # SQLite and Postgres alike, so tracked_item_id is still set while
+    # the snapshot columns read through it.
+    cur.execute(
+        "UPDATE escalation_ticket_records SET "
+        f"snap_employee_login = {snap('employee_login')}, snap_full_name = {snap('full_name')}, "
+        f"snap_fc = {snap('fc')}, snap_subcategory = {snap('subcategory')}, "
+        f"snap_status = {snap('status')}, snap_due_date = {snap('due_date')}, "
+        f"removed_at = ?, tracked_item_id = NULL WHERE tracked_item_id IN ({ids})",
+        [_now()] + list(params))
+    kept = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    cur.execute(f"DELETE FROM record_escalations WHERE tracked_item_id IN ({ids})", list(params))
+    closed = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    return {"ticket_records_kept": kept, "escalations_closed": closed}
 
 
 def add_tracked_item(section, employee_login, full_name, fc, am_login,
@@ -5453,6 +5507,7 @@ def get_upload_status_by_section(sections):
 
 def reset_section(section):
     conn = get_db()
+    _release_items(conn.cursor(), "section = ?", [section])
     conn.execute("DELETE FROM tracked_items WHERE section = ?", (section,))
     conn.commit()
     conn.close()
@@ -6657,16 +6712,27 @@ def get_escalation_ticket(ticket_id):
         conn.close()
         return None
     ticket = dict(row)
+    # LEFT JOIN: a record that has since left the data is detached from
+    # the ticket but kept on it as it was (see _release_items).
     rec_rows = conn.execute(
-        """SELECT etr.category as ticket_category, ti.* FROM escalation_ticket_records etr
-           JOIN tracked_items ti ON ti.id = etr.tracked_item_id WHERE etr.ticket_id=?""",
+        """SELECT etr.category as ticket_category, etr.snap_employee_login, etr.snap_full_name, etr.snap_fc,
+                  etr.snap_subcategory, etr.snap_status, etr.snap_due_date, etr.removed_at, ti.*
+           FROM escalation_ticket_records etr
+           LEFT JOIN tracked_items ti ON ti.id = etr.tracked_item_id WHERE etr.ticket_id=?""",
         (ticket_id,),
     ).fetchall()
     comment_rows = conn.execute(
         "SELECT * FROM escalation_ticket_comments WHERE ticket_id=? ORDER BY posted_at ASC", (ticket_id,)
     ).fetchall()
     conn.close()
-    ticket["records"] = [dict(r) for r in rec_rows]
+    records = []
+    for r in rec_rows:
+        rec = dict(r)
+        if rec.get("id") is None:
+            for col in ("employee_login", "full_name", "fc", "subcategory", "status", "due_date"):
+                rec[col] = rec.get("snap_" + col)
+        records.append(rec)
+    ticket["records"] = records
     ticket["comments"] = [dict(r) for r in comment_rows]
     ticket["category_list"] = [c for c in (ticket["categories"] or "").split(",") if c]
     return ticket

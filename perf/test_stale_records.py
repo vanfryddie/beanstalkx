@@ -16,7 +16,7 @@ fails = []
 
 
 def check(name, cond, detail=""):
-    print(("  PASS  " if cond else "  FAIL  ") + name + (("  " + detail) if detail and not cond else ""))
+    print(("  PASS  " if cond else "  FAIL  ") + name + (("  " + str(detail)) if detail and not cond else ""))
     if not cond:
         fails.append(name)
 
@@ -52,6 +52,11 @@ def ranking():
 
 def wipe(*logins):
     conn = db.get_db()
+    # Tickets and escalations point at the records, and the database
+    # holds them to it: they go first (this is the scratch site).
+    for table in ("escalation_ticket_records", "escalation_ticket_comments", "escalation_tickets",
+                  "record_escalations"):
+        conn.execute(f"DELETE FROM {table}")
     conn.execute("DELETE FROM tracked_items WHERE section='compliance_safety'")
     conn.execute("DELETE FROM tracked_items WHERE section='planning_bts'")
     if logins:
@@ -206,7 +211,7 @@ def upload(body, name):
         "section": "compliance_safety", "mode": "csv",
         "file": (io.BytesIO((SAFETY_HEADER + body).encode()), name)},
         content_type="multipart/form-data", follow_redirects=True)
-    return " ".join(m.strip() for m in re.findall(r"Imported[^<]*", r.get_data(as_text=True)))
+    return " ".join(m.strip() for m in re.findall(r"Import(?:ed| failed)[^<]*", r.get_data(as_text=True)))
 
 
 # From empty, so "first upload" means what it says: the sections above
@@ -257,6 +262,66 @@ small = upload(row("tsr_s1", "tsr_stayer"), "small2.csv")
 check("two of three going is not evidence of a bad file",
       len(items()) == 1, str([i["employee_login"] for i in items()]))
 check("so they are removed", "Removed 2 record" in small, small)
+
+print("\n14. A record on an escalation ticket, or escalated itself, can still leave the export")
+# The incident: on Postgres, which enforces the reference, a safety upload
+# failed outright — "update or delete on table tracked_items violates
+# foreign key constraint escalation_ticket_records_tracked_item_id_fkey" —
+# because the prune tried to delete a record a ticket still pointed at.
+conn = db.get_db()
+conn.execute("DELETE FROM escalation_ticket_records")
+conn.execute("DELETE FROM escalation_ticket_comments")
+conn.execute("DELETE FROM escalation_tickets")
+conn.execute("DELETE FROM record_escalations")
+conn.execute("DELETE FROM tracked_items WHERE section='compliance_safety'")
+conn.commit(); conn.close()
+upload(row("tsr_t1", "tsr_stayer", topic="Forklift") + row("tsr_t2", "tsr_stayer") + row("tsr_t3", "tsr_stayer"),
+       "ticketed.csv")
+by_login = {i["employee_login"]: i for i in items()}
+ticket_number = db.create_escalation_ticket(["compliance"], "Overdue safety", "tsr_stayer", "tsr_stayer",
+                                            {"compliance": [by_login["tsr_t1"]["id"]]}, "test")
+db.escalate_records([by_login["tsr_t2"]["id"]], "test") if hasattr(db, "escalate_records") else None
+conn = db.get_db()
+ticket_id = conn.execute("SELECT id FROM escalation_tickets WHERE ticket_number=?", (ticket_number,)).fetchone()["id"]
+if not conn.execute("SELECT 1 FROM record_escalations").fetchone():
+    conn.execute("INSERT INTO record_escalations (tracked_item_id, phase, target_login, status, escalated_by, escalated_at) "
+                 "VALUES (?,1,?,'open',?,?)", (by_login["tsr_t2"]["id"], "tsr_stayer", "test", db._now()))
+conn.commit(); conn.close()
+message = upload(row("tsr_t3", "tsr_stayer"), "left.csv")
+check("the upload goes through instead of failing on the ticket's reference",
+      "Import failed" not in message and [i["employee_login"] for i in items()] == ["tsr_t3"], message)
+ticket = db.get_escalation_ticket(ticket_id)
+rec = (ticket or {}).get("records") or [{}]
+check("the ticket keeps the record it was raised about, as it was",
+      len(ticket["records"]) == 1 and rec[0].get("employee_login") == "tsr_t1"
+      and rec[0].get("subcategory") == "Forklift" and rec[0].get("status"), rec)
+check("marked as no longer in the data, with the date", bool(rec[0].get("removed_at")), rec)
+conn = db.get_db()
+left = conn.execute("SELECT COUNT(*) AS n FROM record_escalations").fetchone()["n"]
+conn.close()
+check("an escalation on a record that left goes with it", left == 0, str(left))
+check("and the upload says so", "escalation" in message.lower(), message)
+html = application.application.test_client()
+with html.session_transaction() as s:
+    s["login"], s["role"], s["auth_source"], s["site"] = "admin", "admin", "manual", SITE
+conn = db.get_db()
+conn.execute("DELETE FROM escalation_ticket_records")
+conn.execute("DELETE FROM escalation_tickets")
+conn.commit(); conn.close()
+upload(row("tsr_t4", "tsr_stayer"), "reset.csv")
+by_login = {i["employee_login"]: i for i in items()}
+db.create_escalation_ticket(["compliance"], "x", "tsr_stayer", "tsr_stayer",
+                            {"compliance": [by_login["tsr_t4"]["id"]]}, "test")
+try:
+    db.reset_section("compliance_safety")
+    cleared = True
+except Exception as exc:
+    cleared = repr(exc)
+check("clearing the section keeps the ticket's records the same way", cleared is True and not items(), str(cleared))
+conn = db.get_db()
+conn.execute("DELETE FROM escalation_ticket_records")
+conn.execute("DELETE FROM escalation_tickets")
+conn.commit(); conn.close()
 
 wipe(*NAMES)
 print("\n" + "=" * 62)
