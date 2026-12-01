@@ -23,7 +23,7 @@ import csv
 import io
 import uuid
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 import threading
 import functools
 from datetime import datetime, date, timedelta
@@ -4395,17 +4395,140 @@ def delete_shift_rotation(rotation_id):
     conn.close()
 
 
+def _most_common(counter):
+    """The most frequent key; a tie goes to the first in a fixed order, so
+    the answer does not depend on the order rows came back in."""
+    return max(sorted(counter, key=repr), key=lambda k: counter[k]) if counter else None
+
+
+@request_memoize
+def sspot_shift_patterns():
+    """What the SSPOT calendar says each shift code works, per base code.
+
+    SSPOT schedules a cohort — the code plus a side, 'D58F81ZO-IB', -OB,
+    -IC for ICQA — while the roster and every other export carry only the
+    base code. Nothing read the calendar for the Shifts page, so a site
+    with a full SSPOT export still showed every code unconfigured and
+    costed everyone at the flat fallback. A code works a date when any of
+    its sides does, as the replay reads it: the sides of one code differ
+    by a day or two in seventy, and the roster cannot say which side a
+    person is on.
+
+    Beyond the dates the calendar covers, a code gets its typical week:
+    as many days as it averaged over the full weeks, on the weekdays it
+    worked most, at its most common times. A rotation is not inferred. Most codes' weeks do not
+    repeat in any cycle fourteen weeks can confirm, and a guessed cycle
+    would be stated as fact on every date it reached."""
+    conn = get_db()
+    try:
+        rows = conn.execute("SELECT shift_code, shift, work_date, start_at, end_at, hours FROM shift_calendar "
+                            "WHERE shift_code IS NOT NULL AND shift_code <> ''").fetchall()
+    except Exception:
+        rows = []
+    finally:
+        conn.close()
+    raw = defaultdict(lambda: {"hours": defaultdict(Counter), "times": defaultdict(Counter), "shift": Counter()})
+    for r in rows:
+        code = (r["shift_code"] or "").strip().upper()
+        day = (r["work_date"] or "")[:10]
+        try:
+            weekday = date.fromisoformat(day).weekday()
+        except ValueError:
+            continue
+        entry = raw[code]
+        entry["hours"][day][r["hours"]] += 1
+        entry["shift"][r["shift"]] += 1
+        if r["start_at"] and r["end_at"]:
+            entry["times"][weekday][(r["start_at"][11:16], r["end_at"][11:16], r["hours"])] += 1
+    patterns = {}
+    for code, entry in raw.items():
+        dates = {day: _most_common(hours) for day, hours in entry["hours"].items()}
+        lo, hi = min(dates), max(dates)
+        first, last = date.fromisoformat(lo), date.fromisoformat(hi)
+        monday = first + timedelta(days=(7 - first.weekday()) % 7)
+        full = []                                         # Mondays of weeks the calendar covers whole
+        while monday + timedelta(days=6) <= last:
+            full.append(monday)
+            monday += timedelta(days=7)
+        weeks = full or sorted({date.fromisoformat(d) - timedelta(days=date.fromisoformat(d).weekday())
+                                for d in dates})
+        worked_in = Counter()
+        hours_total = days_total = 0.0
+        for monday in weeks:
+            for offset in range(7):
+                day = (monday + timedelta(days=offset)).isoformat()
+                if day in dates:
+                    worked_in[offset] += 1
+                    if full:
+                        days_total += 1
+                        hours_total += dates[day] or 0.0
+        # As many days as the code really averages, on the weekdays it works
+        # most. "Every weekday worked in half the weeks" gave a code that
+        # averages five days a six-day week, and every date past the
+        # calendar a fifth more capacity than the site schedules.
+        if full:
+            per_week = max(0, min(7, round(days_total / len(full))))
+        else:
+            per_week = sum(1 for wd in range(7) if worked_in[wd] * 2 >= len(weeks))
+        busiest = sorted(range(7), key=lambda wd: (-worked_in[wd], wd))[:per_week]
+        typical = [wd in busiest and worked_in[wd] > 0 for wd in range(7)]
+        shift = _most_common(entry["shift"]) or _derive_shift(code)
+        days = []
+        for wd in range(7):
+            start, end, hours = _most_common(entry["times"][wd]) or (None, None, None)
+            days.append({"weekday": wd, "name": WEEKDAYS[wd], "short": WEEKDAY_SHORT[wd],
+                         "start_time": start, "end_time": end, "unpaid_break_minutes": 0,
+                         "hours": (hours or 0.0) if typical[wd] else 0.0})
+        worked = [d for d in days if d["hours"]]
+        time_set = {"id": None, "name": "SSPOT", "shift": shift, "note": None, "source": "sspot", "days": days,
+                    "hours_by_weekday": {d["weekday"]: d["hours"] for d in days},
+                    "typical_hours": round(sum(d["hours"] for d in worked) / len(worked), 2) if worked else 0.0,
+                    "days_with_times": len(worked)}
+        rotation = {"id": None, "name": "SSPOT typical week", "cycle_weeks": 1, "anchor_monday": None,
+                    "source": "sspot", "average_days": sum(typical),
+                    "weeks": [{"cycle_week": 0, "worked": typical, "days": sum(typical),
+                               "off": [WEEKDAY_SHORT[i] for i, w in enumerate(typical) if not w]}]}
+        patterns[code] = {
+            "code": code, "shift": shift, "dates": dates, "first_day": lo, "last_day": hi,
+            "time_set": time_set, "rotation": rotation,
+            # Measured over the weeks the calendar covers whole, not the
+            # typical week: a code on six days one week and four the next
+            # averages five, and its typical week may say four or six.
+            "average_days": round(days_total / len(full), 2) if full else float(sum(typical)),
+            "average_hours": round(hours_total / len(full), 2) if full else round(
+                sum(d["hours"] for d in days), 2),
+        }
+    return patterns
+
+
 @request_memoize
 def get_shift_codes():
-    """Every configured code, with its times and rotation resolved."""
+    """Every code with its times and rotation resolved: the ones a
+    manager configured, then the SSPOT calendar for every code that has
+    no working times set by hand (`source` says which). Codes only the
+    calendar knows are included, marked `virtual`, so the length of a
+    shift on a date counts everyone SSPOT schedules on it."""
     conn = get_db()
     rows = [dict(r) for r in conn.execute("SELECT * FROM shift_codes ORDER BY code").fetchall()]
     conn.close()
     sets = {s["id"]: s for s in get_shift_time_sets()}
     rotations = {r["id"]: r for r in get_shift_rotations()}
+    patterns = sspot_shift_patterns()
+    known = {row["code"] for row in rows}
+    rows += [{"code": code, "shift": None, "time_set_id": None, "rotation_id": None, "active": 1,
+              "note": None, "virtual": True} for code in sorted(set(patterns) - known)]
+    rows.sort(key=lambda row: row["code"])
     for row in rows:
         row["time_set"] = sets.get(row["time_set_id"])
         row["rotation"] = rotations.get(row["rotation_id"])
+        row["sspot"] = None
+        row["source"] = "manual" if row["time_set"] else None
+        if not row["time_set"] and row["code"] in patterns:
+            pattern = patterns[row["code"]]
+            row.update(sspot=pattern, source="sspot", time_set=pattern["time_set"],
+                       rotation=pattern["rotation"], configured=True, average_days=pattern["average_days"],
+                       average_hours=pattern["average_hours"], shift=row["shift"] or pattern["shift"])
+            continue
         row["shift"] = row["shift"] or (row["time_set"] or {}).get("shift") or _derive_shift(row["code"])
         row["configured"] = bool(row["time_set"])
         row["average_days"] = (row["rotation"] or {}).get("average_days")
@@ -4481,6 +4604,20 @@ def seen_shift_codes():
     return counts
 
 
+_SHIFT_INDEX = [None, {}]
+
+
+def _shift_code_index(codes):
+    """{code: entry} for a list from get_shift_codes, built once per list.
+    It was rebuilt on every call, and a page asks for every code on every
+    day of a period: a hundred codes over a quarter is nine thousand dict
+    builds of a hundred entries each. The list itself is kept, not its
+    id, so a new list at a reused address cannot read an old index."""
+    if _SHIFT_INDEX[0] is not codes:
+        _SHIFT_INDEX[0], _SHIFT_INDEX[1] = codes, {c["code"]: c for c in codes}
+    return _SHIFT_INDEX[1]
+
+
 def shift_code_day(code, day, codes=None):
     """What one code does on one date: whether it is a working day and
     how many paid hours it is.
@@ -4494,8 +4631,7 @@ def shift_code_day(code, day, codes=None):
         except ValueError:
             return {"working": False, "hours": 0.0, "configured": False, "reason": "bad date"}
     code = (code or "").strip().upper()
-    by_code = {c["code"]: c for c in (codes if codes is not None else get_shift_codes())}
-    entry = by_code.get(code)
+    entry = _shift_code_index(codes if codes is not None else get_shift_codes()).get(code)
     weekday = day.weekday()
     if not entry or not entry.get("time_set"):
         working = weekday < SHIFT_FALLBACK_DAYS
@@ -4505,6 +4641,20 @@ def shift_code_day(code, day, codes=None):
     if not entry.get("active", 1):
         return {"working": False, "hours": 0.0, "configured": True,
                 "shift": entry["shift"], "reason": "code retired"}
+    pattern = entry.get("sspot") if entry.get("source") == "sspot" else None
+    if pattern and pattern["first_day"] <= day.isoformat() <= pattern["last_day"]:
+        iso = day.isoformat()
+        if iso not in pattern["dates"]:
+            return {"working": False, "hours": 0.0, "configured": True, "shift": entry["shift"],
+                    "source": "sspot", "reason": "rostered off"}
+        hours = pattern["dates"][iso] or entry["time_set"]["hours_by_weekday"].get(weekday) or SHIFT_FALLBACK_HOURS
+        return {"working": True, "hours": hours, "configured": True, "shift": entry["shift"],
+                "source": "sspot", "reason": None}
+    if pattern:
+        hours = entry["time_set"]["hours_by_weekday"].get(weekday, 0.0)
+        return {"working": hours > 0, "hours": hours, "configured": True, "shift": entry["shift"],
+                "source": "sspot_typical", "reason": "beyond the SSPOT calendar: its typical week"
+                if hours > 0 else "beyond the SSPOT calendar: off in its typical week"}
 
     hours = entry["time_set"]["hours_by_weekday"].get(weekday, 0.0)
     rotation = entry.get("rotation")
@@ -4560,10 +4710,15 @@ def shift_coverage():
     capacity figure drawn mostly from the fallback is a guess wearing a
     decimal point."""
     seen = seen_shift_codes()
-    configured = {c["code"] for c in get_shift_codes() if c.get("time_set")}
+    codes = get_shift_codes()
+    configured = {c["code"] for c in codes if c.get("time_set")}
+    from_sspot = {c["code"] for c in codes if c.get("source") == "sspot"}
     total_people = sum(seen.values())
     covered = sum(n for code, n in seen.items() if code in configured)
+    spans = [(c["sspot"]["first_day"], c["sspot"]["last_day"]) for c in codes if c.get("sspot")]
     return {
+        "codes_from_sspot": len(from_sspot & set(seen)), "codes_by_hand": len((configured - from_sspot) & set(seen)),
+        "sspot_first": min((a for a, _b in spans), default=None), "sspot_last": max((b for _a, b in spans), default=None),
         "codes_seen": len(seen), "codes_configured": len(configured & set(seen)),
         "codes_unconfigured": sorted(set(seen) - configured),
         "people": total_people, "people_covered": covered,

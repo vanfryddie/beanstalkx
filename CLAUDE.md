@@ -137,6 +137,20 @@ deliberately accumulating lookup that nothing clears, so it must never be
 used to answer "is this person still here" — `logins_in_current_data()`
 reads only the tables an upload replaces or prunes.
 
+**Shift codes read the SSPOT calendar** (`sspot_shift_patterns`). SSPOT
+schedules cohorts (`D58F81ZO-IB`, `-OB`, `-IC`); everything else carries
+the base code. Nothing read the calendar for the Shifts page, so a site
+with a full export showed every code unconfigured (1 Dec).
+- Inside the calendar's dates, a code works a date when any side does
+  (as the replay reads it), for that day's hours.
+- Beyond them, its typical week: as many days as it averaged over whole
+  weeks, on the weekdays it worked most, labelled `sspot_typical`.
+- No rotation is inferred: most codes' weeks repeat in no cycle fourteen
+  weeks can confirm.
+- Times set by hand on a code win over SSPOT for that code.
+- Calendar-only codes nobody is on are kept for shift lengths (`virtual`)
+  but left off the page.
+
 ## Cross-training standards evaluation
 
 The Cross Learning Model tab leads with a replay of past shifts against

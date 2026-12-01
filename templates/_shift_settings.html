@@ -110,6 +110,11 @@
         data are on a code with real times behind it. Anyone on an unconfigured code is costed
         at a flat {{ shift_fallback_hours }}-hour,
         five-day week, which is an assumption every capacity figure inherits.
+        {% if shift_coverage.codes_from_sspot %}<br>{{ shift_coverage.codes_from_sspot }} code{{ 's' if shift_coverage.codes_from_sspot != 1 }}
+        take{{ 's' if shift_coverage.codes_from_sspot == 1 }} their days and times from the SSPOT calendar
+        ({{ shift_coverage.sspot_first }} to {{ shift_coverage.sspot_last }}; after that, each code's typical week),
+        {{ shift_coverage.codes_by_hand }} from settings made here. Times are as SSPOT gives them, unpaid breaks included.
+        Setting working times on a code below replaces SSPOT for that code.{% endif %}
       {% endif %}
     </span>
   </div>
@@ -189,15 +194,16 @@
         {% set configured = {} %}
         {% for c in shift_codes %}{% set _ = configured.update({c.code: c}) %}{% endfor %}
         {% set all_codes = (seen_shift_codes.keys() | list + configured.keys() | list) | unique | sort %}
-        {% for code in all_codes %}
+        {% for code in all_codes if seen_shift_codes.get(code) or not (configured.get(code) or {}).get('virtual') %}
         {% set c = configured.get(code) %}
+        {% set sspot = c and c.source == 'sspot' %}
         <tr class="{{ 'sh-unmapped' if not (c and c.time_set) }}">
           <th scope="row" class="mono">{{ code }}<input type="hidden" name="code" value="{{ code }}"></th>
           <td class="num mono">{{ seen_shift_codes.get(code) or '—' }}</td>
           <td>{{ shifts.get(c.shift if c else none, (c.shift if c else none) or '—') }}</td>
           <td>
             <select name="time_set_id">
-              <option value="">— not configured —</option>
+              <option value="">{{ '— from SSPOT —' if sspot else '— not configured —' }}</option>
               {% for time_set in shift_time_sets %}
               <option value="{{ time_set.id }}" {{ 'selected' if c and c.time_set_id == time_set.id }}>{{ time_set.name }} ({{ shifts.get(time_set.shift, time_set.shift) }})</option>
               {% endfor %}
@@ -205,7 +211,7 @@
           </td>
           <td>
             <select name="rotation_id">
-              <option value="">— every day its times cover —</option>
+              <option value="">{{ '— SSPOT calendar —' if sspot else '— every day its times cover —' }}</option>
               {% for rotation in shift_rotations %}
               <option value="{{ rotation.id }}" {{ 'selected' if c and c.rotation_id == rotation.id }}>{{ rotation.name }}</option>
               {% endfor %}

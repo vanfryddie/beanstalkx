@@ -9666,8 +9666,12 @@ def _shift_preview(weeks=4):
     monday = today - timedelta(days=today.weekday())
     days = [monday + timedelta(days=offset) for offset in range(weeks * 7)]
     rows = []
+    seen = db.seen_shift_codes()
     for code in codes:
-        if not code.get("time_set"):
+        # A code only the SSPOT calendar knows, with nobody on it in the
+        # data, is a row of noise here: SSPOT lists every cohort the site
+        # has ever scheduled.
+        if not code.get("time_set") or (code.get("virtual") and not seen.get(code["code"])):
             continue
         cells = []
         for day in days:
@@ -9678,8 +9682,8 @@ def _shift_preview(weeks=4):
         worked = [c for c in cells if c["working"]]
         rows.append({
             "code": code["code"], "shift": code["shift"],
-            "time_set": (code["time_set"] or {}).get("name"),
-            "rotation": (code["rotation"] or {}).get("name"),
+            "time_set": "From SSPOT" if code.get("source") == "sspot" else (code["time_set"] or {}).get("name"),
+            "rotation": None if code.get("source") == "sspot" else (code["rotation"] or {}).get("name"),
             "cells": cells,
             "days_per_week": round(len(worked) / weeks, 2),
             "hours_per_week": round(sum(c["hours"] for c in worked) / weeks, 2),

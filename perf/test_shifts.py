@@ -278,6 +278,108 @@ for route in ("times", "rotation", "codes"):
 
 wipe()
 fresh()
+
+print("\n12. Codes the SSPOT calendar schedules need no setting up")
+# SSPOT schedules cohorts — the code plus a side, -IB, -OB, -IC — and the
+# roster carries the base code. Nothing read the calendar here, so a site
+# with a full SSPOT export showed every code unconfigured (1 Dec). An
+# invented code on a scratch site: four whole weeks alternating six days
+# and four, the OB side alone on the last Sunday.
+import csv, io
+db.init_global_db()
+if not db.get_site("ZQ84"):
+    db.create_site("ZQ84", "Shift scratch", "EU", "test")
+db.set_current_site("ZQ84")
+db.init_db()
+conn = db.get_db()
+for table in ("shift_calendar", "shift_codes", "shift_rotation_days", "shift_rotations",
+              "shift_time_days", "shift_time_sets"):
+    conn.execute("DELETE FROM " + table)
+conn.commit()
+conn.close()
+fresh()
+START = date(2026, 3, 2)                                   # a Monday
+out = io.StringIO()
+w = csv.writer(out)
+w.writerow(["Calendar Day", "FC", "Cohort", "Shift Pattern", "Main Process", "Shift Start Date", "Start Time", "End Time"])
+for week in range(4):
+    for wd in (range(6) if week % 2 == 0 else range(4)):
+        day = START + timedelta(days=7 * week + wd)
+        start, end = ("10:45", "18:00") if wd == 5 else ("06:00", "14:45")
+        w.writerow([f"{day} 00:00:00", "ZQ84", "D99TESTA-IB", "Day", "INBOUND", "2025-01-01 00:00:00",
+                    f"{day} {start}:00", f"{day} {end}:00"])
+EXTRA = START + timedelta(days=27)                         # the last Sunday, so four whole weeks
+w.writerow([f"{EXTRA} 00:00:00", "ZQ84", "D99TESTA-OB", "Day", "OUTBOUND", "2025-01-01 00:00:00",
+            f"{EXTRA} 06:00:00", f"{EXTRA} 14:45:00"])
+loaded = db.ingest_shift_calendar_csv(out.getvalue().encode(), "sspot_invented.csv")
+check("the invented calendar loads", loaded["loaded"] == 21, str(loaded))
+fresh()
+codes = db.get_shift_codes()
+entry = next((c for c in codes if c["code"] == "D99TESTA"), None)
+check("the base code is configured from SSPOT, with no -IB or -OB on it",
+      entry and entry["source"] == "sspot" and entry["configured"] and not any("-" in c["code"] for c in codes),
+      str(entry and entry.get("source")))
+day = lambda week, wd: START + timedelta(days=7 * week + wd)
+check("a scheduled weekday works the calendar's hours", db.shift_code_day("D99TESTA", day(0, 0), codes=codes)
+      == {"working": True, "hours": 8.75, "configured": True, "shift": "early", "source": "sspot", "reason": None},
+      str(db.shift_code_day("D99TESTA", day(0, 0), codes=codes)))
+check("and a Saturday its own, shorter day", db.shift_code_day("D99TESTA", day(0, 5), codes=codes)["hours"] == 7.25)
+check("a day with no row is off, in the four-day week as in the six",
+      not db.shift_code_day("D99TESTA", day(1, 4), codes=codes)["working"]
+      and db.shift_code_day("D99TESTA", day(1, 4), codes=codes)["reason"] == "rostered off")
+check("a day only one side works counts, as the replay counts it",
+      db.shift_code_day("D99TESTA", EXTRA, codes=codes)["working"])
+check("the code averages the five days a week it really works", entry and entry["average_days"] == 5.25
+      and entry["average_hours"] == round((4 * 8.75 * 4 + 2 * 8.75 + 2 * 7.25 + 8.75) / 4, 2),
+      str(entry and (entry["average_days"], entry["average_hours"])))
+typical = entry["rotation"]["weeks"][0]["worked"] if entry else []
+check("past the calendar it keeps that many days, on the weekdays it works most",
+      typical == [True, True, True, True, True, False, False], str(typical))
+after = day(5, 0)
+state = db.shift_code_day("D99TESTA", after, codes=codes)
+check("and says so on every date it reaches", state["working"] and state["source"] == "sspot_typical"
+      and "beyond the SSPOT calendar" in state["reason"], str(state))
+check("a code SSPOT does not know is still unconfigured, and costed as an assumption",
+      not db.shift_code_day("N00NOPE", day(0, 0), codes=codes)["configured"])
+span = db.shift_code_hours_between("D99TESTA", day(0, 0), day(3, 6), codes=codes)
+check("hours over the calendar are the calendar's", span["days"] == 21 and not span["assumed"], str(span))
+real_seen = db.seen_shift_codes
+db.seen_shift_codes = lambda: {"D99TESTA": 12, "N00NOPE": 3}
+try:
+    fresh()
+    cover = db.shift_coverage()
+    check("coverage counts it, and says where its times came from",
+          cover["codes_configured"] == 1 and cover["codes_from_sspot"] == 1 and cover["people_covered"] == 12
+          and cover["sspot_first"] == START.isoformat(), str(cover))
+    c = client()
+    with c.session_transaction() as sess:
+        sess["site"] = "ZQ84"
+    html = c.get("/ld-management/settings?tab=shifts", follow_redirects=True).get_data(as_text=True)
+    check("the page says the times come from SSPOT", "from the SSPOT calendar" in html and "— from SSPOT —" in html)
+    check("and its preview shows the code", "From SSPOT" in html)
+    set_id = db.save_shift_time_set(None, "Hand set", "early",
+                                    [{"weekday": wd, "start_time": "06:00", "end_time": "16:30",
+                                      "unpaid_break_minutes": 30} for wd in range(4)])
+    db.save_shift_code("D99TESTA", time_set_id=set_id)
+    fresh()
+    mine = next(c for c in db.get_shift_codes() if c["code"] == "D99TESTA")
+    check("working times set by hand replace SSPOT for that code",
+          mine["source"] == "manual" and db.shift_code_day("D99TESTA", day(0, 0))["hours"] == 10.0
+          and not db.shift_code_day("D99TESTA", day(0, 5))["working"])
+    db.save_shift_code("D99TESTA", time_set_id=None)
+    fresh()
+    check("and cleared, SSPOT takes it back", next(c for c in db.get_shift_codes()
+                                                  if c["code"] == "D99TESTA")["source"] == "sspot")
+finally:
+    db.seen_shift_codes = real_seen
+    conn = db.get_db()
+    for table in ("shift_calendar", "shift_codes", "shift_time_days", "shift_time_sets"):
+        conn.execute("DELETE FROM " + table)
+    conn.commit()
+    conn.close()
+    db.set_current_site("SCN2")
+    fresh()
+
 print("\n" + "=" * 62)
 print("ALL SHIFT CHECKS PASSED" if not fails else f"{len(fails)} FAILURE(S): {fails}")
 sys.exit(1 if fails else 0)
