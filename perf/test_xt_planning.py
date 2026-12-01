@@ -993,8 +993,8 @@ conn.commit()
 conn.close()
 db.set_current_site("SCN2")
 st = application._xt_eval_settings()
-check("unsaved, the site's defaults apply: Peak from 20 November, SPP from Pack Singles",
-      st["seasons"][0]["start"] == "11-20" and st["policies"]["process:spp"] == ["pack singles"])
+check("unsaved, the site's defaults apply: Peak from 20 November, SP - Auto SLAM (Smart Paper) from Pack Singles",
+      st["seasons"][0]["start"] == "11-20" and st["policies"]["process:sp - auto slam"] == ["pack singles"])
 
 print("\n8. Why shifts met plan, or did not")
 c = cell(world(vets=4), 2)

@@ -8472,6 +8472,42 @@ def fclm_streams_save():
     return back
 
 
+@application.route("/fclm/rename", methods=["POST"])
+def fclm_rename_save():
+    """Rename LDIS process names to the labour tool's SQL job names — every
+    choice on the list saved at once. A name is renamed everywhere LDIS
+    stores one (standards, internal targets, ambassador processes,
+    policies, scenarios, feedback, stored volume), and the FCLM history is
+    attributed again so trained status follows."""
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if _effective_role() not in ADMIN_TIER_ROLES:
+        return _deny("Only admins and trainers can rename processes.")
+    jobs = db.sql_job_names()
+    renames, problems = {}, []
+    for i in range(int(request.form.get("rename_rows") or 0)):
+        old = (request.form.get(f"old_{i}") or "").strip()
+        new = (request.form.get(f"new_{i}") or "").strip()
+        if not old or not new:
+            continue
+        if new not in jobs:
+            problems.append(f"{new} is not a job in the SQL")
+            continue
+        renames[old] = new
+    if renames:
+        where = db.rename_processes(renames, login_id)
+        db.reapply_fclm_streams(login_id)
+        _XT_PREP_CACHE.clear()
+        flash(f"Renamed to the SQL's names: " + "; ".join(f"{o} → {n}" for o, n in list(renames.items())[:8])
+              + ("…" if len(renames) > 8 else "") + f" (in {', '.join(sorted(where)) or 'nothing stored'}).", "success")
+    elif not problems:
+        flash("Nothing chosen to rename.", "info")
+    if problems:
+        flash("Not renamed: " + "; ".join(problems) + ".", "warning")
+    return redirect(url_for("ld_settings", tab="data") + "#fclm-rename")
+
+
 @application.route("/fclm/sync/settings", methods=["POST"])
 def fclm_sync_settings_save():
     login_id = _require_login()
@@ -9492,6 +9528,7 @@ def ld_settings():
         planning_status=db.planning_data_status() if tab == "data" else None,
         fclm_status=db.fclm_sync_status() if tab == "data" else None,
         fclm_streams=db.get_fclm_streams() if tab == "data" else [],
+        fclm_rename=db.sql_rename_status() if tab == "data" else None,
         fclm_unmapped=db.fclm_unmapped_streams() if tab == "data" else [],
         fclm_stream_conflicts=db.FCLM_STREAM_SEED_CONFLICTS,
         fclm_ppr_map=db.get_fclm_ppr_map() if tab == "data" else {},

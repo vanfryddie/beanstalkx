@@ -5319,3 +5319,6 @@ a.xs-rec:not(.is-changed) { font-weight: 600; }
    button and the rest of the Data Upload tab stay within reach. */
 .fsync-streams .dash-table-scroll { max-height: 520px; overflow: auto; }
 .fsync-stream-table thead th { position: sticky; top: 0; background: var(--bg, var(--panel, #fff)); z-index: 1; }
+
+.fsync-rename { margin-top: 12px; }
+.fsync-rename-table select { max-width: 100%; }

@@ -10946,45 +10946,15 @@ def parse_fclm_streams_text(text):
     return rows, conflicts, problems
 
 
-def _fclm_vocabulary():
-    """The process names LDIS already uses elsewhere — standards' targets,
-    internal targets, ambassador processes, the function map — lower-case
-    to as spelled. A job is labelled with one of these where it can be, so
-    switching to the stream map does not rename what the Standards tab,
-    retention and ambassador readiness match on."""
-    names = {}
-    try:
-        for d in get_xt_standard_defs():
-            if d.get("target"):
-                names[d["target"].strip().lower()] = d["target"].strip()
-        for t in get_internal_xt_targets():
-            if t.get("target_process"):
-                names[t["target_process"].strip().lower()] = t["target_process"].strip()
-        for processes in get_ambassador_processes_by_department().values():
-            for p in processes:
-                names[p.strip().lower()] = p.strip()
-    except Exception:
-        pass
-    for v in get_function_process_map().values():
-        names[v.strip().lower()] = v.strip()
-    return names
-
-
 def label_fclm_jobs(rows, vocabulary=None):
-    """Give each row the LDIS process its job is called: the name LDIS
-    already uses for it if any of the job's own words, functions or
-    process path match one, else the job name as written. Rows that
-    already carry a process keep it."""
-    vocabulary = _fclm_vocabulary() if vocabulary is None else vocabulary
-    by_job = defaultdict(list)
+    """Give each row its LDIS process: the job as the labour tool's SQL
+    names it, exactly. The site asked for LDIS to use the SQL's names
+    throughout (1 Dec), so a job is never relabelled with an older LDIS
+    name; the older names are renamed to the SQL's instead (see
+    adopt_sql_process_names). A row that names its process explicitly — a
+    CSV with a process column, or an edit in the table — keeps it."""
     for r in rows:
-        by_job[r["job"]].append(r)
-    for job, members in by_job.items():
-        candidates = [job.split(" - ", 1)[-1], job]
-        candidates += [m["function_name"] for m in members] + [m["process_name"] for m in members]
-        label = next((vocabulary[c.strip().lower()] for c in candidates if c and c.strip().lower() in vocabulary), job)
-        for m in members:
-            m["process"] = m.get("process") or label
+        r["process"] = r.get("process") or r["job"]
     return rows
 
 
@@ -11011,6 +10981,11 @@ def get_fclm_streams():
     conn = get_db()
     rows = [dict(r) for r in conn.execute("SELECT * FROM fclm_streams ORDER BY process, job, process_id, function_id").fetchall()]
     conn.close()
+    if rows and not get_app_setting("fclm_sql_names"):
+        # A map seeded before the site chose the SQL's names carried older
+        # LDIS labels; switch it, and rename the rest of LDIS to match.
+        adopt_sql_process_names("system")
+        return get_fclm_streams()
     if rows or get_app_setting("fclm_streams_seeded"):
         return rows
     try:
@@ -11019,7 +10994,259 @@ def get_fclm_streams():
     except OSError:
         return []
     save_fclm_streams(label_fclm_jobs(seed), "system-seed")
+    adopt_sql_process_names("system-seed")
     return get_fclm_streams()
+
+
+# ---- One vocabulary: the labour tool's job names ---------------------------
+#
+# LDIS stores process names in many places — the standards' targets,
+# internal targets, ambassador processes, training costs, staffing
+# policies, scenarios, feedback, answers, uploaded volume. The site asked
+# for all of them to be the SQL's short_job_name, exactly (1 Dec). A name
+# that matches exactly one job is renamed automatically; one that matches
+# several (Pack Singles is four jobs in the SQL) or none is left for a
+# manager to choose, on the Data Upload tab, and renamed when they save.
+
+def sql_job_names():
+    """The labour tool's job names, from the stream map."""
+    conn = get_db()
+    jobs = {r["job"] for r in conn.execute("SELECT DISTINCT job FROM fclm_streams WHERE job IS NOT NULL").fetchall()}
+    conn.close()
+    return jobs
+
+
+def process_names_in_use():
+    """Every process name LDIS stores outside the stream map, with where
+    it is used. A name the SQL does not have is one the pages cannot
+    match against FCLM."""
+    used = defaultdict(set)
+    conn = get_db()
+    for sql, where in (("SELECT DISTINCT target AS n FROM xt_standards", "standards"),
+                       ("SELECT DISTINCT target_process AS n FROM internal_xt_targets", "internal targets"),
+                       ("SELECT DISTINCT process AS n FROM ambassador_process_definitions", "ambassador processes"),
+                       ("SELECT DISTINCT process AS n FROM xt_training_costs", "training costs"),
+                       ("SELECT DISTINCT process AS n FROM xt_scenario_lines", "scenarios"),
+                       ("SELECT DISTINCT process AS n FROM xt_feedback", "feedback"),
+                       ("SELECT DISTINCT process AS n FROM process_volume WHERE source IS NULL OR source <> 'fclm'",
+                        "uploaded volume")):
+        for r in conn.execute(sql).fetchall():
+            if r["n"] and r["n"].strip():
+                used[r["n"].strip()].add(where)
+    conn.close()
+    text = get_app_setting("xt_staffing_policies")
+    for line in (text or "").splitlines():
+        name, sep, _rest = line.partition("=")
+        if sep and name.strip() and not name.strip().lower().startswith("dept:"):
+            used[name.strip()].add("staffing policies")
+    for key, where in (("xt_process_owners", "owner answers"),):
+        try:
+            for k in json.loads(get_app_setting(key) or "{}"):
+                used[k].add(where)
+        except (ValueError, TypeError):
+            pass
+    for v in get_function_process_map().values():
+        used[v].add("function map")
+    return {k: sorted(v) for k, v in used.items()}
+
+
+def suggest_sql_job(name, streams=None):
+    """The SQL job an older LDIS name is, when exactly one fits: the job
+    itself; the one job whose name ends in it ("Decant" is "IB - Decant");
+    the one job all of a function of that name belongs to ("Stow Each
+    Nike" is "RSP - Stow"); or the one job a process path of that name
+    feeds ("Pack Multis" is "RSP - Multipack"). Returns (job or None,
+    candidates) — the candidates are what a manager chooses from when no
+    single job fits."""
+    streams = get_fclm_streams_raw() if streams is None else streams
+    key = (name or "").strip().lower()
+    jobs = sorted({r["job"] for r in streams if r.get("job")})
+    if any(j.lower() == key for j in jobs):
+        return next(j for j in jobs if j.lower() == key), []
+    if not key:
+        return None, []
+    word = re.compile(r"\b" + re.escape(key) + r"\b", re.I)
+    # Jobs that mention the name anywhere, as a word: the other jobs a
+    # short name could equally mean ("Pack" is in a dozen of them).
+    mentioned = sorted({r["job"] for r in streams if r.get("job")
+                        and (word.search(r["job"]) or word.search(r.get("function_name") or ""))})
+    candidates = []
+    for rule, test in (("tail", lambda r: r["job"].split(" - ", 1)[-1].strip().lower() == key),
+                       ("function", lambda r: (r.get("function_name") or "").strip().lower() == key),
+                       ("path", lambda r: (r.get("process_name") or "").strip().lower() == key)):
+        hits = sorted({r["job"] for r in streams if r.get("job") and test(r)})
+        # Only the end of a job's name: certain only if no other job or
+        # function uses the word. "Pack" ends "VRET - Pack" but is also
+        # P2R's packing; it is offered, not assumed.
+        certain = len(hits) == 1 and (rule != "tail" or set(mentioned) <= set(hits))
+        if certain and not candidates:
+            return hits[0], []
+        for h in hits:
+            if h not in candidates:
+                candidates.append(h)
+    for h in mentioned:
+        if h not in candidates:
+            candidates.append(h)
+    return None, candidates
+
+
+def get_fclm_streams_raw():
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM fclm_streams").fetchall()]
+    conn.close()
+    return rows
+
+
+def _rename_rows(conn, table, key_cols, value_cols, old, new):
+    """Rename `process` from old to new in a table whose key includes it,
+    adding into a row that already has the new name instead of clashing."""
+    rows = [dict(r) for r in conn.execute(f"SELECT * FROM {table} WHERE process = ?", (old,)).fetchall()]
+    for r in rows:
+        where = " AND ".join(f"{c} = ?" for c in key_cols)
+        params = [r[c] for c in key_cols]
+        clash = conn.execute(f"SELECT * FROM {table} WHERE process = ? AND {where}", [new] + params).fetchone()
+        if clash:
+            sets = ", ".join(f"{c} = COALESCE({c}, 0) + ?" for c in value_cols)
+            if sets:
+                conn.execute(f"UPDATE {table} SET {sets} WHERE process = ? AND {where}",
+                             [r[c] or 0 for c in value_cols] + [new] + params)
+            conn.execute(f"DELETE FROM {table} WHERE process = ? AND {where}", [old] + params)
+        else:
+            conn.execute(f"UPDATE {table} SET process = ? WHERE process = ? AND {where}", [new, old] + params)
+    return len(rows)
+
+
+def rename_processes(renames, updated_by):
+    """Rename processes everywhere LDIS stores a process name:
+    {old: new}. Rows that would clash with an existing new name are added
+    into it. Returns what was renamed where."""
+    renames = {o.strip(): n.strip() for o, n in (renames or {}).items() if o and n and o.strip() != n.strip()}
+    if not renames:
+        return {}
+    done = defaultdict(int)
+    conn = get_db()
+    for old, new in renames.items():
+        for sql, where in (("UPDATE xt_standards SET target = ? WHERE target = ?", "standards"),
+                           ("UPDATE internal_xt_targets SET target_process = ? WHERE target_process = ?", "internal targets"),
+                           ("UPDATE xt_feedback SET process = ? WHERE process = ?", "feedback")):
+            cur = conn.execute(sql, (new, old))
+            done[where] += max(cur.rowcount or 0, 0)
+        for dept in [r["department"] for r in conn.execute(
+                "SELECT department FROM ambassador_process_definitions WHERE process = ?", (old,)).fetchall()]:
+            if conn.execute("SELECT 1 FROM ambassador_process_definitions WHERE department = ? AND process = ?",
+                            (dept, new)).fetchone():
+                conn.execute("DELETE FROM ambassador_process_definitions WHERE department = ? AND process = ?", (dept, old))
+            else:
+                conn.execute("UPDATE ambassador_process_definitions SET process = ? WHERE department = ? AND process = ?",
+                             (new, dept, old))
+            done["ambassador processes"] += 1
+        if conn.execute("SELECT 1 FROM xt_training_costs WHERE process = ?", (old,)).fetchone():
+            if conn.execute("SELECT 1 FROM xt_training_costs WHERE process = ?", (new,)).fetchone():
+                conn.execute("DELETE FROM xt_training_costs WHERE process = ?", (old,))
+            else:
+                conn.execute("UPDATE xt_training_costs SET process = ? WHERE process = ?", (new, old))
+            done["training costs"] += 1
+        done["scenarios"] += _rename_rows(conn, "xt_scenario_lines", ["scenario_id", "shift"], [], old, new)
+        done["volume"] += _rename_rows(conn, "process_volume", ["fc", "work_date", "shift"], ["units", "hours"], old, new)
+        done["associate days"] += _rename_rows(conn, "associate_day", ["work_date", "shift", "employee_login"],
+                                               ["units", "hours"], old, new)
+        done["associate weeks"] += _rename_rows(conn, "associate_week", ["week_start", "employee_login"],
+                                                ["units", "hours"], old, new)
+    # The model's stored recommendations are keyed by process: asked again.
+    conn.execute("DELETE FROM xt_ai_predictions")
+    conn.commit()
+    conn.close()
+    low = {o.lower(): n for o, n in renames.items()}
+    text = get_app_setting("xt_staffing_policies")
+    if text is not None:
+        lines = []
+        for rule in policy_rules_text(text):
+            lines.append(rule)
+        new_lines = []
+        for line in lines:
+            name, sep, rest = line.partition("=")
+            if sep and name.strip().lower() in low and not name.strip().lower().startswith("dept:"):
+                line = f"{low[name.strip().lower()]} ={rest}"
+                done["staffing policies"] += 1
+            new_lines.append(line)
+        set_app_setting("xt_staffing_policies", "\n".join(new_lines), updated_by)
+    for key in ("xt_process_owners", "xt_function_process_map", "fclm_ppr_map"):
+        try:
+            store = json.loads(get_app_setting(key) or "{}")
+        except ValueError:
+            continue
+        if not isinstance(store, dict):
+            continue
+        changed = False
+        out = {}
+        for k, v in store.items():
+            nk = low.get(str(k).strip().lower(), k) if key == "xt_process_owners" else k
+            nv = low.get(str(v).strip().lower(), v) if key != "xt_process_owners" else v
+            changed |= (nk != k or nv != v)
+            out[nk] = nv
+        if changed:
+            set_app_setting(key, json.dumps(out), updated_by)
+            done[key.replace("xt_", "").replace("_", " ")] += 1
+    # A name link from an answered question is no longer needed once the
+    # standard itself carries the SQL's name.
+    try:
+        aliases = json.loads(get_app_setting("xt_process_aliases") or "{}")
+        kept = {k: v for k, v in aliases.items() if k not in low}
+        if kept != aliases:
+            set_app_setting("xt_process_aliases", json.dumps(kept), updated_by)
+    except ValueError:
+        pass
+    log = json.loads(get_app_setting("fclm_rename_log") or "[]") if get_app_setting("fclm_rename_log") else []
+    log += [{"from": o, "to": n, "at": _now(), "by": updated_by} for o, n in renames.items()]
+    set_app_setting("fclm_rename_log", json.dumps(log[-200:]), updated_by)
+    return dict(done)
+
+
+def policy_rules_text(text):
+    return [ln for ln in (text or "").splitlines() if ln.strip()]
+
+
+def adopt_sql_process_names(updated_by="system"):
+    """Make the SQL's job names LDIS's process names: the stream map's
+    labels become the jobs exactly, every stored name that is exactly one
+    job is renamed to it, and the stored FCLM history is attributed again.
+    Names that are several jobs or none wait for a manager's choice.
+    Runs once; returns what it did."""
+    set_app_setting("fclm_sql_names", _now(), updated_by)
+    conn = get_db()
+    conn.execute("UPDATE fclm_streams SET process = job WHERE job IS NOT NULL AND job <> ''")
+    conn.commit()
+    conn.close()
+    streams = get_fclm_streams_raw()
+    jobs = {r["job"] for r in streams}
+    renames = {}
+    for name in process_names_in_use():
+        if name in jobs:
+            continue
+        job, _candidates = suggest_sql_job(name, streams)
+        if job:
+            renames[name] = job
+    done = rename_processes(renames, updated_by)
+    reapply_fclm_streams(updated_by)
+    return {"renamed": renames, "where": done}
+
+
+def sql_rename_status():
+    """For the Data Upload tab: names still not the SQL's, each with the
+    jobs it could be, and what was renamed already."""
+    streams = get_fclm_streams_raw()
+    jobs = {r["job"] for r in streams}
+    pending = []
+    for name, where in sorted(process_names_in_use().items(), key=lambda x: x[0].lower()):
+        if name in jobs:
+            continue
+        job, candidates = suggest_sql_job(name, streams)
+        pending.append({"name": name, "where": where, "suggestion": job, "candidates": candidates})
+    try:
+        log = json.loads(get_app_setting("fclm_rename_log") or "[]")
+    except ValueError:
+        log = []
+    return {"pending": pending, "jobs": sorted(jobs), "log": log[-60:]}
 
 
 def fclm_stream_map():

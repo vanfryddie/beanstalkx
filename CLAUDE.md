@@ -240,9 +240,19 @@ holds a Midway session.
     Associate day, process day and associate week are derived from them
     (`_derive_fclm_day` / `_derive_fclm_week`). A map change is applied to
     stored history by `reapply_fclm_streams`, without reading FCLM again.
-  - Seeded labels reuse the names LDIS already matches on (standards,
-    internal targets, ambassador processes) so switching does not empty
-    the Standards tab.
+  - **Process names are the SQL's `short_job_name`, exactly** (the site
+    asked for a 100% match, 1 Dec). The map carries the job as the
+    process. `adopt_sql_process_names` (once per site) renames every
+    stored name that is exactly one job everywhere it is stored
+    (`rename_processes`). That covers standards, internal targets,
+    ambassador processes, training costs, policies, scenarios, feedback,
+    stored volume and owner answers. A name that is several jobs (Pack
+    Singles is four) or none waits for a manager's choice on Data Upload
+    (`/fclm/rename`, one save).
+  - `suggest_sql_job` renames on its own only when certain. A name that
+    is only the end of a job's name ("Pack" ends "VRET - Pack") counts
+    only if no other job or function uses the word. Do not loosen it: a
+    wrong rename is applied everywhere.
 - **FCLM keeps intraday detail for about five weeks.** Older days asked
   for as an intraday window came back empty, were logged "empty" and were
   read again every run, so history stopped at 26 October. Days past
@@ -269,8 +279,9 @@ Configured on the model tab's Configuration sub-tab, parsed by
 uses `DEFAULT_POLICIES` / `DEFAULT_SEASONS`; an empty saved value means
 cleared and must stay cleared.
 
-- **Staffing policies**: `SPP = Pack Singles`, `Rebin = Chutings`,
-  `Induct = Chutings` (AFE is Chutings in FCLM's names),
+- **Staffing policies**: `SP - Auto SLAM = Pack Singles`,
+  `AFE - Rebin = Chutings`, `AFE - Induct = Chutings` (process names are
+  the SQL's jobs; departments keep FCLM's area names, and AFE is Chutings),
   `dept:Ship Dock = home`. They are shown to everyone on the model tab
   (`_xt_policies.html`) and edited there by rule or as text
   (`/model/policies`). A forbidden source contributes nobody, the

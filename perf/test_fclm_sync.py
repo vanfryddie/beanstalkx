@@ -164,19 +164,29 @@ db.set_current_site(SITE)
 db.init_db()
 
 
-def wipe():
+def wipe(keep_map_off=None):
     conn = db.get_db()
     for table in ("employee_roster", "associate_day", "associate_week", "process_volume", "fclm_sync_log",
                   "xt_hours", "shift_calendar", "fclm_streams", "fclm_stream_rows", "fclm_ppr_raw"):
         conn.execute(f"DELETE FROM {table}")
-    conn.execute("DELETE FROM app_settings WHERE key IN (?, ?, ?, ?, ?, ?, ?)",
+    conn.execute("DELETE FROM app_settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  ("fclm_sync_settings", "fclm_ppr_map", "xt_function_process_map", "fclm_week_state",
-                  "fclm_area_departments", "fclm_intraday_horizon", "fclm_streams_seeded"))
+                  "fclm_area_departments", "fclm_intraday_horizon", "fclm_streams_seeded", "fclm_sql_names",
+                  "fclm_rename_log"))
     conn.commit()
     conn.close()
+    if MAP_OFF:
+        db.set_app_setting("fclm_streams_seeded", "1", "test")
+        db.set_app_setting("fclm_sql_names", "test", "test")
 
 
+MAP_OFF = True
 wipe()
+# Sections 2 to 3d test attribution by function name against a hand-built
+# vocabulary, so they run with no stream map: marked seeded and adopted,
+# the map stays empty. Sections 3e and 3f test the map itself.
+db.set_app_setting("fclm_streams_seeded", "1", "test")
+db.set_app_setting("fclm_sql_names", "test", "test")
 # Hours on Function: who belongs where, and the process vocabulary.
 conn = db.get_db()
 for login, dept, fn in (("zqanna", "Pack Singles", "Stow Each Nike"), ("zqbert", "RSP", "Stow Each Nike"),
@@ -629,6 +639,7 @@ check("the served reader reads old days by day and says which span it used",
       "rollupDayUrl" in served and "body.span" in served and "@version      1.5.0" in served)
 
 print("\n3e. One process, several FCLM streams")
+MAP_OFF = False
 # The site's labour tool maps each process path + function to a job, and
 # a job can take several of them. Keyed by the name alone, "Scan Packages"
 # under OB Problem Solve and under V-Returns Support were one process.
@@ -646,9 +657,8 @@ check("and one function name under two paths is two processes (OBPS and VRET pac
 check("a stream the source gave to two jobs keeps the first, and the page can say so",
       next(r for r in streams if r["process_id"] == "1002994" and r["function_id"] == "4300010621")["job"]
       == "AFE - Process Guide" and ("1002994", "4300010621") in db.FCLM_STREAM_SEED_CONFLICTS)
-labelled = db.label_fclm_jobs([dict(r, process=None) for r in streams if r["job"] == "RSP - AR Pick"], {"pick": "Pick"})
-check("a job is called by the name LDIS already uses for it, so the standards still match",
-      {r["process"] for r in labelled} == {"Pick"})
+check("every stream counts as the SQL's job, named exactly as the SQL names it",
+      all(r["process"] == r["job"] for r in streams) and smap[("1003001", "4300000184")] == "RSP - AR Pick")
 read = {p["process_id"] for p in db.fclm_read_processes()}
 check("the sync reads every path the map names, the Ship Dock ones included",
       {"1720696278899", "1720696536911", "1003029", "1003030"} <= read and "1002993" in read)
@@ -720,6 +730,87 @@ check("the labour tool's SQL is read as it is, and a stream given to two jobs is
 html = c.get("/ld-management/settings?tab=data").get_data(as_text=True)
 check("the Data Upload tab shows the map, editable, with one save", 'id="fclm-streams"' in html and 'name="pid_0"' in html
       and "Save the map" in html)
+wipe()
+
+print("\n3f. Every process name is the SQL's")
+# The site asked for LDIS to use the labour tool's SQL job names
+# throughout. A name that is exactly one job is renamed everywhere on its
+# own; one that is several jobs (Pack Singles is four) or none is left
+# for a manager to choose, and renamed everywhere when they save.
+wipe()
+db.set_current_site(SITE)
+conn = db.get_db()
+conn.execute("DELETE FROM xt_standards")
+conn.execute("DELETE FROM internal_xt_targets")
+conn.execute("DELETE FROM ambassador_process_definitions")
+conn.execute("DELETE FROM xt_training_costs")
+for i, (label, source, target) in enumerate((("STOW -> P2R", "RSP", "Pick To Rebin"), ("SM -> STOW", "Pack Singles", "Stow Each Nike"),
+                                             ("IB -> SM", "Receive", "Pack Singles"))):
+    conn.execute("INSERT INTO xt_standards (sort_order, scenario, std_key, label, xt_group, source, target, pct_early, "
+                 "pct_late, pct_night) VALUES (?,?,?,?,?,?,?,?,?,?)", (i, "general", f"k{i}", label, "ob", source, target, 5, 5, 5))
+conn.execute("INSERT INTO internal_xt_targets (sort_order, direction, label, source_dept, target_process) VALUES (?,?,?,?,?)",
+             (1, "Outbound", "AFE Rebin", "Chutings", "Rebin"))
+conn.execute("INSERT INTO internal_xt_targets (sort_order, direction, label, source_dept, target_process) VALUES (?,?,?,?,?)",
+             (2, "Outbound", "P2R Pack", "Pack Multis", "Pack"))
+conn.execute("INSERT INTO ambassador_process_definitions (department, process, added_by, added_at) VALUES (?,?,?,?)",
+             ("RSP", "SmartPaper", "test", db._now()))
+conn.execute("INSERT INTO xt_training_costs (process, train_hours, updated_at) VALUES (?,?,?)", ("Decant", 30, db._now()))
+conn.commit()
+conn.close()
+db.set_app_setting("xt_staffing_policies", "Pack Singles = Pack Singles\nRebin = Chutings\ndept:Ship Dock = home", "test")
+db.get_fclm_streams()                                     # seeds, then adopts the SQL's names
+conn = db.get_db()
+targets = sorted(r["target"] for r in conn.execute("SELECT target FROM xt_standards").fetchall())
+internal = conn.execute("SELECT target_process FROM internal_xt_targets WHERE label = 'AFE Rebin'").fetchone()["target_process"]
+p2r = conn.execute("SELECT target_process FROM internal_xt_targets WHERE label = 'P2R Pack'").fetchone()["target_process"]
+amb = conn.execute("SELECT process FROM ambassador_process_definitions").fetchone()["process"]
+cost = conn.execute("SELECT process FROM xt_training_costs").fetchone()["process"]
+conn.close()
+check("names that are exactly one job are renamed everywhere on their own",
+      targets == ["Pack Singles", "RSP - Pick To Rebin", "RSP - Stow"] and amb == "SP - Auto SLAM" and cost == "IB - Decant",
+      (targets, amb, cost))
+check("and a name the SQL splits or does not have is left as it was", internal == "Rebin")
+check("a short word is not renamed on a guess: P2R's 'Pack' is not 'VRET - Pack', though that job ends in it",
+      p2r == "Pack", p2r)
+status = db.sql_rename_status()
+pending = {p["name"]: p for p in status["pending"]}
+check("those are listed for a choice, with the jobs they could be",
+      set(pending) == {"Pack Singles", "Rebin", "Pack"} and pending["Pack Singles"]["candidates"][:4]
+      == ["OB - PCNS", "SM MIX", "SP - SM1", "SP - SM2"] and "AFE - Rebin" in pending["Rebin"]["candidates"]
+      and "staffing policies" in pending["Rebin"]["where"], pending)
+c = client()
+page = c.get("/ld-management/settings?tab=data").get_data(as_text=True)
+check("the Data Upload tab asks for them, all on one form", 'id="fclm-rename"' in page and page.count('name="new_') == 3)
+form = {"rename_rows": "3"}
+for i, name in enumerate(sorted(pending)):
+    form[f"old_{i}"] = name
+    form[f"new_{i}"] = {"Pack Singles": "SP - SM1", "Rebin": "AFE - Rebin", "Pack": "RSP - Multipack"}[name]
+r = c.post("/fclm/rename", data=form, follow_redirects=True)
+conn = db.get_db()
+targets = sorted(r2["target"] for r2 in conn.execute("SELECT target FROM xt_standards").fetchall())
+# By label: with two internal targets, an unordered read is the engine's choice (Postgres differs from SQLite).
+internal = conn.execute("SELECT target_process FROM internal_xt_targets WHERE label = 'AFE Rebin'").fetchone()["target_process"]
+conn.close()
+policies = db.get_app_setting("xt_staffing_policies")
+check("one save renames every choice everywhere: standards, internal targets, staffing policies",
+      targets == ["RSP - Pick To Rebin", "RSP - Stow", "SP - SM1"] and internal == "AFE - Rebin"
+      and policies.splitlines()[:2] == ["SP - SM1 = Pack Singles", "AFE - Rebin = Chutings"]
+      and "dept:Ship Dock = home" in policies, (targets, internal, policies))
+check("a department is not a process: the policy's departments keep their names",
+      "= Pack Singles" in policies and "= Chutings" in policies)
+check("after which every name in LDIS is the SQL's, and the page says so",
+      not db.sql_rename_status()["pending"]
+      and "Every process name in LDIS is the SQL" in c.get("/ld-management/settings?tab=data").get_data(as_text=True))
+r = c.post("/fclm/rename", data={"rename_rows": "1", "old_0": "RSP - Stow", "new_0": "Not A Job"}, follow_redirects=True)
+check("a name that is not a job in the SQL is refused", "Not A Job is not a job in the SQL" in r.get_data(as_text=True))
+conn = db.get_db()
+conn.execute("DELETE FROM xt_standards")
+conn.execute("DELETE FROM internal_xt_targets")
+conn.execute("DELETE FROM ambassador_process_definitions")
+conn.execute("DELETE FROM xt_training_costs")
+conn.execute("DELETE FROM app_settings WHERE key IN (?,?,?)", ("xt_staffing_policies", "fclm_sql_names", "fclm_rename_log"))
+conn.commit()
+conn.close()
 wipe()
 
 print("\n4. The whole loop, in a browser")

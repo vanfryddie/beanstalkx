@@ -364,12 +364,12 @@ def _days(prep, process, shift, sources, vet_rate, rates, scenario, keep_day=Non
 
 # -- context the arithmetic must respect: seasons and staffing policies --------
 
-# SCN2's own rules, as a manager wrote them: Smart Paper is staffed from
-# Pack Singles alone, Rebin and Induct from AFE alone, and Ship Dock
-# takes no cross-trainees. AFE is Chutings in FCLM's department names
-# (the standards reference in db.py maps it the same way). Defaults a
-# site edits, not facts.
-DEFAULT_POLICIES = ("SPP = Pack Singles\nSmart Paper = Pack Singles\nRebin = Chutings\nInduct = Chutings\n"
+# SCN2's own rules, as a manager wrote them: Smart Paper (SP - Auto SLAM)
+# is staffed from Pack Singles alone, Rebin and Induct from AFE alone,
+# and Ship Dock takes no cross-trainees. Process names are the labour
+# tool's SQL job names, as the site asked (1 Dec); AFE is Chutings in
+# FCLM's department names. Defaults a site edits, not facts.
+DEFAULT_POLICIES = ("SP - Auto SLAM = Pack Singles\nAFE - Rebin = Chutings\nAFE - Induct = Chutings\n"
                     "dept:Ship Dock = home")
 # Peak runs from 20 November into the new year. "protect" means no
 # cross-training pool is cut while it is on or in the weeks before it.
