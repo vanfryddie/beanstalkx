@@ -515,3 +515,24 @@ recommendation, **Your call** records agree, disagree (with a reason) or
 
 Everything learned is listed under "What it has learned from feedback",
 and each item can be removed.
+
+## FCLM streams (1 Dec)
+
+A process is a set of FCLM streams, each a process path id and a function
+id, as the site's labour tool maps them. For example, Pick is RF Pick,
+MultiLowDensityPick and MultiFlow Picking under path 1003001.
+
+The default map is `data_templates/fclm_streams_default.csv`:
+- 138 streams in 83 jobs across 36 process paths;
+- two streams were given to two jobs in the source, and the first was
+  kept.
+
+It is edited on L&D Settings → Data Upload → FCLM streams → processes,
+row by row with one save, or by pasting or uploading a CSV
+(`process_id,function_id,job[,process]`) or the tool's SQL.
+
+The sync reads every path the map names. Raw rows are stored per stream,
+so every save re-attributes the stored history and rebuilds trained
+status. Days read before 1 Dec (reader 1.5.0) have no stream rows; they
+change when read again ("Read every day in the window again").
+

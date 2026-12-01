@@ -7976,7 +7976,7 @@ def _floor_match_lines():
             for path in paths for scheme in ("https", "http")]
 
 
-FLOOR_READER_RELEASE = "1.4.0"
+FLOOR_READER_RELEASE = "1.5.0"
 
 
 def _floor_reader_version():
@@ -8264,7 +8264,9 @@ def fclm_sync_plan():
     return jsonify({
         "allowed": True,
         "warehouse_id": db.get_current_site(),
-        "processes": db.get_floor_processes(),
+        # Every process path the stream map names, not only the floor's
+        # list: the Ship Dock paths were in neither until the map came.
+        "processes": db.fclm_read_processes(),
         "days": db.fclm_due_days(),
         "weeks": db.fclm_due_weeks(),
         "concurrency": settings["concurrency"],
@@ -8304,6 +8306,7 @@ def fclm_sync_day():
         "employee_id": _floor_text(r.get("employee_id"), 20),
         "process_key": _floor_text(r.get("process_key"), 60),
         "process_id": _floor_text(r.get("process_id"), 20),
+        "function_id": _floor_text(r.get("function_id"), 20),
         "function_name": _floor_text(r.get("function_name"), 120),
         "paid_hours": r.get("paid_hours") if isinstance(r.get("paid_hours"), (int, float)) else None,
         "units": r.get("units") if isinstance(r.get("units"), (int, float)) else None,
@@ -8370,6 +8373,8 @@ def fclm_sync_week():
         return jsonify({"error": "too many rows"}), 413
     clean_rows = [{"employee_id": _floor_text(r.get("employee_id"), 20),
                    "function_name": _floor_text(r.get("function_name"), 120),
+                   "process_id": _floor_text(r.get("process_id"), 20),
+                   "function_id": _floor_text(r.get("function_id"), 20),
                    "paid_hours": r.get("paid_hours") if isinstance(r.get("paid_hours"), (int, float)) else None,
                    "units": r.get("units") if isinstance(r.get("units"), (int, float)) else None}
                   for r in rows if isinstance(r, dict)]
@@ -8405,6 +8410,66 @@ def fclm_sync_roster():
         result["hours"] = db.rebuild_hours_from_fclm(taken_by=login_id)
     _XT_PREP_CACHE.clear()
     return jsonify({"ok": result["status"] == "complete", **result})
+
+
+@application.route("/fclm/streams", methods=["POST"])
+def fclm_streams_save():
+    """The FCLM stream map — which process path and function make up which
+    LDIS process — saved as edited rows, or replaced by a pasted or
+    uploaded mapping (a CSV, or the labour tool's SQL), in one save. The
+    stored history is then attributed again through the new map and
+    trained status rebuilt, so a change shows everywhere at once."""
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if _effective_role() not in ADMIN_TIER_ROLES:
+        return _deny("Only admins and trainers can change how FCLM is read.")
+    back = redirect(url_for("ld_settings", tab="data") + "#fclm-streams")
+    f = request.form
+    upload = request.files.get("file")
+    pasted = (f.get("paste") or "").strip()
+    if upload and upload.filename:
+        pasted = upload.read().decode("utf-8", errors="replace")
+    if pasted:
+        rows, conflicts, problems = db.parse_fclm_streams_text(pasted)
+        if problems or not rows:
+            flash("Not saved: " + "; ".join(problems or ["the mapping was empty"]) + ".", "warning")
+            return back
+        if f.get("mode") == "add":
+            current = {(r["process_id"], r["function_id"]): r for r in db.get_fclm_streams()}
+            for r in db.label_fclm_jobs(rows):
+                current[(r["process_id"], r["function_id"])] = r
+            rows = list(current.values())
+        else:
+            rows = db.label_fclm_jobs(rows)
+        note = f" {len(conflicts)} stream(s) were given to more than one job; the first was kept " \
+               f"({'; '.join(c['function_name'] + ': ' + c['kept'] for c in conflicts[:3])})." if conflicts else ""
+    else:
+        rows, problems = [], []
+        for i in range(int(f.get("stream_rows") or 0)):
+            pid = (f.get(f"pid_{i}") or "").strip().lstrip("0")
+            fid = (f.get(f"fid_{i}") or "").strip().lstrip("0")
+            process = (f.get(f"process_{i}") or "").strip()[:120]
+            if f.get(f"remove_{i}") or not (pid or fid or process):
+                continue
+            if not (pid.isdigit() and fid.isdigit() and process):
+                problems.append(f"row {i + 1} needs a process path id, a function id and a process")
+                continue
+            rows.append({"process_id": pid, "function_id": fid, "process": process,
+                         "process_name": (f.get(f"pname_{i}") or "").strip(),
+                         "function_name": (f.get(f"fname_{i}") or "").strip(),
+                         "job": (f.get(f"job_{i}") or "").strip() or process})
+        if problems:
+            flash("Not saved: " + "; ".join(problems[:5]) + ".", "warning")
+            return back
+        note = ""
+    db.save_fclm_streams(rows, login_id)
+    result = db.reapply_fclm_streams(login_id)
+    _XT_PREP_CACHE.clear()
+    flash(f"Stream map saved: {len(rows)} streams in {len({r['process'] for r in rows})} processes. "
+          f"{result['days']} stored day(s) and {result['weeks']} week(s) attributed again"
+          f"{', trained status rebuilt' if result.get('hours') == 'complete' else ''}.{note}", "success")
+    return back
 
 
 @application.route("/fclm/sync/settings", methods=["POST"])
@@ -9426,6 +9491,9 @@ def ld_settings():
         xt_freshness=db.xt_hours_freshness(),
         planning_status=db.planning_data_status() if tab == "data" else None,
         fclm_status=db.fclm_sync_status() if tab == "data" else None,
+        fclm_streams=db.get_fclm_streams() if tab == "data" else [],
+        fclm_unmapped=db.fclm_unmapped_streams() if tab == "data" else [],
+        fclm_stream_conflicts=db.FCLM_STREAM_SEED_CONFLICTS,
         fclm_ppr_map=db.get_fclm_ppr_map() if tab == "data" else {},
         fclm_areas=db.learn_area_departments(login_id) if tab == "data" else {},
         fclm_coverage=db.fclm_history_coverage(db.get_fclm_sync_settings()["backfill_days"]) if tab == "data" else 0,

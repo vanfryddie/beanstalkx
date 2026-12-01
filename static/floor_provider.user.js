@@ -22,7 +22,7 @@
 // ==UserScript==
 // @name         LDIS Floor Sync
 // @namespace    ldis
-// @version      1.4.0-__LDIS_BUILD__
+// @version      1.5.0-__LDIS_BUILD__
 // @description  Sweeps FCLM for who is on the floor, and once a day reads yesterday's Function Rollup, Process Path Rollup and Employee Roster, and posts them to the L&D Operations Console.
 // @match        __LDIS_MATCH__
 // @grant        GM_xmlhttpRequest
@@ -41,7 +41,7 @@
 
     var CONFIG_URL = '__LDIS_CONFIG__';
     var POST_URL = '__LDIS_POST__';
-    var READER_VERSION = '1.4.0-__LDIS_BUILD__';
+    var READER_VERSION = '1.5.0-__LDIS_BUILD__';
     var FCLM_PLAN_URL = '__LDIS_FCLM_PLAN__';
     var FCLM_DAY_URL = '__LDIS_FCLM_DAY__';
     var FCLM_ROSTER_URL = '__LDIS_FCLM_ROSTER__';
@@ -247,6 +247,12 @@
             var map = gridIndex(table);
             if (!map || !('id' in map) || !('name' in map)) continue;
             var fn = functionNameFor(table);
+            /* The function's id, from the table ("function-4300034958") or
+               its caption ("Stow Each Nike [4300034958]"). With the process
+               path it is what the server's stream map is keyed on: a name
+               alone can mean different work under different paths. */
+            var fid = (/^function-(\d+)$/.exec(table.id || '') || [])[1]
+                || (/\[(\d+)\]/.exec((table.querySelector('caption') || {}).textContent || '') || [])[1] || null;
             var unitsAt = unitsKey(map);
             var rows = table.querySelectorAll('tbody tr');
             for (var r = 0; r < rows.length; r++) {
@@ -274,6 +280,7 @@
                     process_key: process.key,
                     process_name: process.label,
                     function_name: fn,
+                    function_id: fid,
                     paid_hours: numberAt(cells, map['paid hours total']),
                     units: unitsAt ? numberAt(cells, map[unitsAt]) : null,
                     unit_type: unitsAt ? unitsAt.replace(/ unit$/, '').split(' ').pop().replace(/-total$/, '').toUpperCase() : null
@@ -1124,6 +1131,7 @@
                                 rows.push({
                                     employee_id: r.employee_id, process_key: process.key,
                                     process_id: process.process_id, function_name: r.function_name,
+                                    function_id: r.function_id,
                                     paid_hours: r.paid_hours, units: r.units, unit_type: r.unit_type
                                 });
                             });

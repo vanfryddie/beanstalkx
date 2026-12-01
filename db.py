@@ -2571,6 +2571,35 @@ def init_db():
             taken_at TEXT,
             PRIMARY KEY (sync_date, kind)
         );
+        CREATE TABLE IF NOT EXISTS fclm_streams (
+            process_id TEXT NOT NULL,
+            function_id TEXT NOT NULL,
+            process_name TEXT,
+            function_name TEXT,
+            job TEXT,
+            process TEXT NOT NULL,
+            note TEXT,
+            updated_by TEXT,
+            updated_at TEXT,
+            PRIMARY KEY (process_id, function_id)
+        );
+        CREATE TABLE IF NOT EXISTS fclm_stream_rows (
+            span TEXT NOT NULL,
+            period TEXT NOT NULL,
+            shift TEXT NOT NULL,
+            employee_login TEXT NOT NULL,
+            process_id TEXT NOT NULL,
+            function_id TEXT NOT NULL,
+            function_name TEXT,
+            units REAL,
+            hours REAL,
+            PRIMARY KEY (span, period, shift, employee_login, process_id, function_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_fclm_stream_rows_period ON fclm_stream_rows(span, period);
+        CREATE TABLE IF NOT EXISTS fclm_ppr_raw (
+            work_date TEXT PRIMARY KEY,
+            items TEXT
+        );
         """
     )
         # Safe migrations for columns added after the tables above first
@@ -10854,6 +10883,197 @@ def ingest_shift_calendar_csv(file_bytes, filename, uploaded_by=None):
     return {"loaded": loaded, "skipped": skipped, "first_day": first, "last_day": last}
 
 
+# ---- FCLM streams: which process paths and functions make up a process ----
+#
+# FCLM books hours to a process path and a function within it, and one
+# LDIS process can be fed from several of them: "Pick" is RF Pick,
+# MultiLowDensityPick and MultiFlow Picking under the Pick path; a cart
+# runner is three functions under three paths. Function names alone do
+# not say which: "Scan Packages" under OB Problem Solve is OBPS, under
+# V-Returns Support it is VRET packing. So the map is keyed by the pair,
+# as the site's other labour tool keys it, and every path it names is
+# read — the built-in list of paths had none of the Ship Dock ones.
+
+FCLM_STREAMS_DEFAULT_PATH = os.path.join(os.path.dirname(__file__), "data_templates", "fclm_streams_default.csv")
+# The same stream given to two jobs in the source mapping. FCLM hours can
+# only count once, so the first is kept and these are shown on the page
+# for a manager to decide.
+FCLM_STREAM_SEED_CONFLICTS = {("1002994", "4300010621"): ["P2R - Process Guide"],
+                              ("1003028", "4300032932"): ["IB - Receive WS"]}
+_SQL_STREAM_RE = re.compile(
+    r"'(\d+)'\s+as\s+process_id,\s*'([^']*)'\s+AS\s+process_name,\s*'(\d+)'\s+AS\s+function_id,\s*"
+    r"'([^']*)'\s+AS\s+function_name\s*,\s*'[^']*'\s+AS\s+unique_key\s*,\s*'([^']*)'\s+AS\s+short_job_name",
+    re.I)
+
+
+def parse_fclm_streams_text(text):
+    """A stream mapping pasted or uploaded: either a CSV with process_id,
+    function_id and job (or process) columns — names optional — or the
+    other tool's SQL (… AS process_id … AS short_job_name). Returns
+    (rows, conflicts, problems): rows de-duplicated on the stream, the
+    first job kept; conflicts list streams given to more than one job."""
+    text = (text or "").strip()
+    found = []
+    if _SQL_STREAM_RE.search(text):
+        for pid, pname, fid, fname, job in _SQL_STREAM_RE.findall(text):
+            found.append({"process_id": pid, "process_name": pname, "function_id": fid,
+                          "function_name": fname, "job": job, "process": None})
+    elif text:
+        reader = csv.DictReader(io.StringIO(text))
+        for raw in reader:
+            row = _ci_row(raw)
+            pid = str(row.get("process_id") or row.get("process id") or "").strip().lstrip("0")
+            fid = str(row.get("function_id") or row.get("function id") or "").strip().lstrip("0")
+            job = (row.get("job") or row.get("short_job_name") or "").strip()
+            process = (row.get("process") or row.get("ldis_process") or "").strip()
+            if pid and fid and (job or process):
+                found.append({"process_id": pid, "function_id": fid,
+                              "process_name": (row.get("process_name") or "").strip(),
+                              "function_name": (row.get("function_name") or "").strip(),
+                              "job": job or process, "process": process or None})
+    rows, conflicts, seen = [], [], {}
+    for r in found:
+        key = (r["process_id"].lstrip("0"), r["function_id"].lstrip("0"))
+        r["process_id"], r["function_id"] = key
+        if key in seen:
+            if (seen[key]["process"] or seen[key]["job"]) != (r["process"] or r["job"]):
+                conflicts.append({"process_id": key[0], "function_id": key[1], "function_name": r["function_name"],
+                                  "kept": seen[key]["process"] or seen[key]["job"], "dropped": r["process"] or r["job"]})
+            continue
+        seen[key] = r
+        rows.append(r)
+    problems = [] if rows or not text else ["nothing in it looked like a stream (process_id, function_id, job)"]
+    return rows, conflicts, problems
+
+
+def _fclm_vocabulary():
+    """The process names LDIS already uses elsewhere — standards' targets,
+    internal targets, ambassador processes, the function map — lower-case
+    to as spelled. A job is labelled with one of these where it can be, so
+    switching to the stream map does not rename what the Standards tab,
+    retention and ambassador readiness match on."""
+    names = {}
+    try:
+        for d in get_xt_standard_defs():
+            if d.get("target"):
+                names[d["target"].strip().lower()] = d["target"].strip()
+        for t in get_internal_xt_targets():
+            if t.get("target_process"):
+                names[t["target_process"].strip().lower()] = t["target_process"].strip()
+        for processes in get_ambassador_processes_by_department().values():
+            for p in processes:
+                names[p.strip().lower()] = p.strip()
+    except Exception:
+        pass
+    for v in get_function_process_map().values():
+        names[v.strip().lower()] = v.strip()
+    return names
+
+
+def label_fclm_jobs(rows, vocabulary=None):
+    """Give each row the LDIS process its job is called: the name LDIS
+    already uses for it if any of the job's own words, functions or
+    process path match one, else the job name as written. Rows that
+    already carry a process keep it."""
+    vocabulary = _fclm_vocabulary() if vocabulary is None else vocabulary
+    by_job = defaultdict(list)
+    for r in rows:
+        by_job[r["job"]].append(r)
+    for job, members in by_job.items():
+        candidates = [job.split(" - ", 1)[-1], job]
+        candidates += [m["function_name"] for m in members] + [m["process_name"] for m in members]
+        label = next((vocabulary[c.strip().lower()] for c in candidates if c and c.strip().lower() in vocabulary), job)
+        for m in members:
+            m["process"] = m.get("process") or label
+    return rows
+
+
+def save_fclm_streams(rows, updated_by):
+    """Replace the stream map with these rows (the whole map, as edited)."""
+    conn = get_db()
+    conn.execute("DELETE FROM fclm_streams")
+    now = _now()
+    for r in rows:
+        conn.execute("INSERT INTO fclm_streams (process_id, function_id, process_name, function_name, job, process, "
+                     "note, updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                     (r["process_id"], r["function_id"], (r.get("process_name") or "")[:120],
+                      (r.get("function_name") or "")[:120], (r.get("job") or r["process"])[:120],
+                      r["process"][:120], (r.get("note") or None), updated_by, now))
+    conn.commit()
+    conn.close()
+    set_app_setting("fclm_streams_seeded", "1", updated_by)
+
+
+def get_fclm_streams():
+    """The stream map, seeded the first time from the site's labour-tool
+    mapping (data_templates/fclm_streams_default.csv). A map a manager has
+    since emptied stays empty: the seed runs once."""
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM fclm_streams ORDER BY process, job, process_id, function_id").fetchall()]
+    conn.close()
+    if rows or get_app_setting("fclm_streams_seeded"):
+        return rows
+    try:
+        with open(FCLM_STREAMS_DEFAULT_PATH, encoding="utf-8") as fh:
+            seed, _conflicts, _problems = parse_fclm_streams_text(fh.read())
+    except OSError:
+        return []
+    save_fclm_streams(label_fclm_jobs(seed), "system-seed")
+    return get_fclm_streams()
+
+
+def fclm_stream_map():
+    """(process path id, function id) -> LDIS process."""
+    return {(r["process_id"], r["function_id"]): r["process"] for r in get_fclm_streams()}
+
+
+def fclm_read_processes():
+    """The process paths a sync reads: the floor's list, and every path
+    the stream map names that the list does not."""
+    processes = list(get_floor_processes())
+    have = {str(p["process_id"]).lstrip("0") for p in processes}
+    extra = {}
+    for r in get_fclm_streams():
+        if r["process_id"] not in have:
+            extra.setdefault(r["process_id"], r.get("process_name") or r["process_id"])
+    for pid, name in sorted(extra.items()):
+        processes.append({"key": f"fclm_{pid}", "process_id": pid, "label": name})
+    return processes
+
+
+def fclm_unmapped_streams(days=35):
+    """Streams read recently that the map does not cover, with the hours
+    on them: what the stream table is missing, largest first."""
+    since = (date.today() - timedelta(days=days)).isoformat()
+    mapped = set(fclm_stream_map())
+    conn = get_db()
+    rows = conn.execute("SELECT process_id, function_id, function_name, SUM(hours) AS hours FROM fclm_stream_rows "
+                        "WHERE span = 'day' AND period >= ? GROUP BY process_id, function_id, function_name",
+                        (since,)).fetchall()
+    conn.close()
+    out = [dict(r) for r in rows if (r["process_id"], r["function_id"]) not in mapped and r["process_id"]]
+    return sorted(out, key=lambda r: -(r["hours"] or 0))[:40]
+
+
+def reapply_fclm_streams(updated_by=None):
+    """Attribute every stored FCLM day and week again through the current
+    stream map, then rebuild trained status from the result. Days read
+    before streams were stored have nothing to re-attribute; they change
+    when read again."""
+    conn = get_db()
+    days = [r["period"] for r in conn.execute(
+        "SELECT DISTINCT period FROM fclm_stream_rows WHERE span = 'day' ORDER BY period").fetchall()]
+    weeks = [r["period"] for r in conn.execute(
+        "SELECT DISTINCT period FROM fclm_stream_rows WHERE span = 'week' ORDER BY period").fetchall()]
+    conn.close()
+    for d in days:
+        _derive_fclm_day(d, updated_by)
+    for w in weeks:
+        _derive_fclm_week(w)
+    hours = rebuild_hours_from_fclm(taken_by=updated_by, force=True) if (days or weeks) else {"status": "nothing"}
+    return {"days": len(days), "weeks": len(weeks), "hours": hours.get("status")}
+
+
 def get_function_process_map():
     """FCLM function name -> process, for associate-day files that carry
     FCLM's own function names (MultiLowDensityPick, RF Pick) instead of
@@ -11231,11 +11451,7 @@ def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=
         conn.close()
         return {"date": day, "status": "empty", "rows": 0, **detail}
     people = fclm_people()
-    canonical = _fclm_process_names()
-    mapping = get_function_process_map()
-    homes = {k.lower(): v for k, v in xt_process_home_departments().items() if k}
-    work, unresolved, no_shift, unmapped = {}, set(), set(), {}
-    process_ids = defaultdict(set)
+    raw, unresolved, no_shift = defaultdict(lambda: [None, 0.0, 0.0]), set(), set()
     for row in rows:
         emp = str(row.get("employee_id") or "").strip().lstrip("0")
         hours = _as_number(row.get("paid_hours")) or 0.0
@@ -11249,19 +11465,88 @@ def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=
         if shift not in SHIFTS:
             no_shift.add(login)
             continue
-        function = (row.get("function_name") or "").strip()
-        process = canonical.get(function.lower()) or mapping.get(function.lower())
-        if not process:
-            process = function or (row.get("process_key") or "unknown")
-            unmapped[process] = unmapped.get(process, 0) + 1
-        if row.get("process_id"):
-            process_ids[process].add(str(row["process_id"]).lstrip("0"))
-        key = (shift, login, process)
-        units = _as_number(row.get("units")) or 0.0
-        prev = work.get(key, (None, 0.0, 0.0))
-        work[key] = (function or prev[0], prev[1] + units, prev[2] + hours)
+        pid = str(row.get("process_id") or "").strip().lstrip("0")
+        fid = str(row.get("function_id") or "").strip().lstrip("0")
+        function = (row.get("function_name") or "").strip() or (row.get("process_key") or "unknown")
+        cell = raw[(shift, login, pid, fid, function if not fid else "")]
+        cell[0] = function
+        cell[1] += _as_number(row.get("units")) or 0.0
+        cell[2] += hours
+    # The rows are kept as FCLM gave them — each person's hours per
+    # process path and function — so a change to which streams make up
+    # which process (fclm_streams) can be applied to the history already
+    # read, without reading FCLM again.
+    conn = get_db()
+    conn.execute("DELETE FROM fclm_stream_rows WHERE span = 'day' AND period = ?", (day,))
+    for (shift, login, pid, fid, _f), (function, units, hours) in raw.items():
+        conn.execute("INSERT INTO fclm_stream_rows (span, period, shift, employee_login, process_id, function_id, "
+                     "function_name, units, hours) VALUES ('day',?,?,?,?,?,?,?,?)",
+                     (day, shift, login, pid, fid or function.lower()[:60], function[:120], round(units, 2),
+                      round(hours, 4)))
+    conn.execute("DELETE FROM fclm_ppr_raw WHERE work_date = ?", (day,))
+    conn.execute("INSERT INTO fclm_ppr_raw (work_date, items) VALUES (?,?)",
+                 (day, json.dumps([i for i in (ppr or []) if isinstance(i, dict)])))
+    conn.commit()
+    conn.close()
+    derived = _derive_fclm_day(day, taken_by)
+    failed = [str(f)[:60] for f in (failed or [])][:50]
+    detail = {"failed": failed, "unresolved_ids": len(unresolved), "no_shift": len(no_shift),
+              "timing": timing or {}, "skipped": list(skipped or [])[:60], "span": span, **derived}
+    status = "complete" if not failed and rows else ("partial" if rows else "empty")
+    conn = get_db()
+    _fclm_log(conn, day, "day", status, derived["stored"], detail, taken_by)
+    conn.commit()
+    conn.close()
+    return {"date": day, "status": status, "rows": derived["stored"], **detail}
 
-    ppr = [i for i in (ppr or []) if isinstance(i, dict)]
+
+def _fclm_process_for(pid, fid, function, streams, canonical, mapping):
+    """The LDIS process one FCLM stream's hours belong to: the stream map
+    (process path + function, as the site configured it) first, then the
+    older name-only mappings, then the function's own name. Returns
+    (process, mapped_by)."""
+    hit = streams.get((pid, fid))
+    if hit:
+        return hit, "stream"
+    key = (function or "").strip().lower()
+    by_name = canonical.get(key) or mapping.get(key)
+    if by_name:
+        return by_name, "name"
+    return function or "unknown", None
+
+
+def _derive_fclm_day(day, taken_by=None):
+    """Associate day and process day for one date, from the stored FCLM
+    stream rows and the current stream map. Run when the day is read, and
+    again for every stored day when the map changes."""
+    streams = fclm_stream_map()
+    canonical = _fclm_process_names()
+    mapping = get_function_process_map()
+    homes = {k.lower(): v for k, v in xt_process_home_departments().items() if k}
+    conn = get_db()
+    raw = conn.execute("SELECT * FROM fclm_stream_rows WHERE span = 'day' AND period = ?", (day,)).fetchall()
+    ppr_row = conn.execute("SELECT items FROM fclm_ppr_raw WHERE work_date = ?", (day,)).fetchone()
+    conn.close()
+    try:
+        ppr = json.loads(ppr_row["items"]) if ppr_row else []
+    except ValueError:
+        ppr = []
+    work, unmapped, process_ids = {}, {}, defaultdict(set)
+    by_stream = 0
+    for r in raw:
+        process, how = _fclm_process_for(r["process_id"], r["function_id"], r["function_name"],
+                                         streams, canonical, mapping)
+        if how is None:
+            label = f"{r['function_name']} [{r['process_id']}/{r['function_id']}]"
+            unmapped[label] = unmapped.get(label, 0) + 1
+        elif how == "stream":
+            by_stream += 1
+        if r["process_id"]:
+            process_ids[process].add(r["process_id"])
+        key = (r["shift"], r["employee_login"], process)
+        prev = work.get(key, (None, 0.0, 0.0))
+        work[key] = (r["function_name"] or prev[0], prev[1] + (r["units"] or 0.0), prev[2] + (r["hours"] or 0.0))
+
     for item in ppr:
         item["process_ids"] = [str(x).lstrip("0") for x in item.get("process_ids") or []]
     manual = get_fclm_ppr_map()
@@ -11270,14 +11555,13 @@ def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=
         target = manual.get((item.get("id") or "").lower()) or manual.get((item.get("name") or "").lower())
         if target:
             manual_items[target.lower()].append(item)
-
     by_process = defaultdict(lambda: [0.0, 0.0])
     for (shift, _login, process), (_f, units, hours) in work.items():
         by_process[(shift, process)][0] += units
         by_process[(shift, process)][1] += hours
     plans, no_plan = {}, []
     for process in {p for (_s, p) in by_process}:
-        rate, line = fclm_plan_rate(process_ids.get(process, ()), ppr, manual_items.get(process.lower()))
+        rate, _line = fclm_plan_rate(process_ids.get(process, ()), ppr, manual_items.get(process.lower()))
         plans[process] = rate
         if rate is None:
             no_plan.append(process)
@@ -11305,17 +11589,11 @@ def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=
             (site, day, shift, process, round(units), round(hours, 2), rate,
              round(units / rate, 2) if rate and units else None, None,
              homes.get(process.lower()), "fclm", taken_by, now))
-    failed = [str(f)[:60] for f in (failed or [])][:50]
-    detail = {"failed": failed, "unresolved_ids": len(unresolved), "no_shift": len(no_shift),
-              "unmapped_functions": sorted(unmapped)[:30], "no_plan_rate": sorted(no_plan)[:30],
-              "people": len({k[1] for k in work}), "processes": len({k[1] for k in by_process}),
-              "timing": timing or {}, "skipped": list(skipped or [])[:60]}
-    detail["span"] = span
-    status = "complete" if not failed and rows else ("partial" if rows else "empty")
-    _fclm_log(conn, day, "day", status, len(work), detail, taken_by)
     conn.commit()
     conn.close()
-    return {"date": day, "status": status, "rows": len(work), **detail}
+    return {"stored": len(work), "unmapped_functions": sorted(unmapped)[:30], "no_plan_rate": sorted(no_plan)[:30],
+            "people": len({k[1] for k in work}), "processes": len({k[2] for k in work}),
+            "by_stream": by_stream, "raw_rows": len(raw)}
 
 
 def record_fclm_roster(rows, taken_by=None):
@@ -11755,9 +12033,7 @@ def record_fclm_week(requested_start, rows, spans, failed, timing=None, skipped=
         set_app_setting("fclm_week_state", json.dumps({"supported": True, "weekday": weekday}), taken_by or "system")
     conn.close()
     people = fclm_people()
-    canonical = _fclm_process_names()
-    mapping = get_function_process_map()
-    totals, unresolved = defaultdict(lambda: [0.0, 0.0]), set()
+    raw, unresolved = defaultdict(lambda: [None, 0.0, 0.0]), set()
     for row in rows:
         emp = str(row.get("employee_id") or "").strip().lstrip("0")
         hours = _as_number(row.get("paid_hours")) or 0.0
@@ -11767,24 +12043,56 @@ def record_fclm_week(requested_start, rows, spans, failed, timing=None, skipped=
         if not person:
             unresolved.add(emp)
             continue
-        function = (row.get("function_name") or "").strip()
-        process = canonical.get(function.lower()) or mapping.get(function.lower()) or function or "unknown"
-        totals[(person[0], process)][0] += _as_number(row.get("units")) or 0.0
-        totals[(person[0], process)][1] += hours
+        pid = str(row.get("process_id") or "").strip().lstrip("0")
+        fid = str(row.get("function_id") or "").strip().lstrip("0")
+        function = (row.get("function_name") or "").strip() or "unknown"
+        cell = raw[(person[0], pid, fid or function.lower()[:60])]
+        cell[0] = function
+        cell[1] += _as_number(row.get("units")) or 0.0
+        cell[2] += hours
     conn = get_db()
-    now = _now()
-    conn.execute("DELETE FROM associate_week WHERE week_start = ?", (actual,))
-    for (login, process), (units, hours) in totals.items():
-        conn.execute("INSERT INTO associate_week (week_start, employee_login, process, units, hours, source, uploaded_at) "
-                     "VALUES (?,?,?,?,?,?,?)", (actual, login, process, round(units, 2), round(hours, 2), "fclm", now))
-    failed = [str(f)[:60] for f in (failed or [])][:50]
-    status = "complete" if not failed else "partial"
-    detail = {"failed": failed, "unresolved_ids": len(unresolved), "people": len({k[0] for k in totals}),
-              "week_start": actual, "timing": timing or {}, "skipped": list(skipped or [])[:60]}
-    _fclm_log(conn, requested_start, "week", status, len(totals), detail, taken_by)
+    conn.execute("DELETE FROM fclm_stream_rows WHERE span = 'week' AND period = ?", (actual,))
+    for (login, pid, fid), (function, units, hours) in raw.items():
+        conn.execute("INSERT INTO fclm_stream_rows (span, period, shift, employee_login, process_id, function_id, "
+                     "function_name, units, hours) VALUES ('week',?,'',?,?,?,?,?,?)",
+                     (actual, login, pid, fid, function[:120], round(units, 2), round(hours, 4)))
     conn.commit()
     conn.close()
-    return {"week_start": requested_start, "status": status, "rows": len(totals), **detail}
+    stored = _derive_fclm_week(actual)
+    failed = [str(f)[:60] for f in (failed or [])][:50]
+    status = "complete" if not failed else "partial"
+    detail = {"failed": failed, "unresolved_ids": len(unresolved), "people": stored["people"],
+              "week_start": actual, "timing": timing or {}, "skipped": list(skipped or [])[:60]}
+    conn = get_db()
+    _fclm_log(conn, requested_start, "week", status, stored["stored"], detail, taken_by)
+    conn.commit()
+    conn.close()
+    return {"week_start": requested_start, "status": status, "rows": stored["stored"], **detail}
+
+
+def _derive_fclm_week(week_start):
+    """Associate week for one week, from its stored stream rows and the
+    current stream map — like _derive_fclm_day, without process volume
+    (a week only feeds the 180-day trained status)."""
+    streams = fclm_stream_map()
+    canonical = _fclm_process_names()
+    mapping = get_function_process_map()
+    conn = get_db()
+    raw = conn.execute("SELECT * FROM fclm_stream_rows WHERE span = 'week' AND period = ?", (week_start,)).fetchall()
+    totals = defaultdict(lambda: [0.0, 0.0])
+    for r in raw:
+        process, _how = _fclm_process_for(r["process_id"], r["function_id"], r["function_name"],
+                                          streams, canonical, mapping)
+        totals[(r["employee_login"], process)][0] += r["units"] or 0.0
+        totals[(r["employee_login"], process)][1] += r["hours"] or 0.0
+    now = _now()
+    conn.execute("DELETE FROM associate_week WHERE week_start = ?", (week_start,))
+    for (login, process), (units, hours) in totals.items():
+        conn.execute("INSERT INTO associate_week (week_start, employee_login, process, units, hours, source, uploaded_at) "
+                     "VALUES (?,?,?,?,?,?,?)", (week_start, login, process, round(units, 2), round(hours, 2), "fclm", now))
+    conn.commit()
+    conn.close()
+    return {"stored": len(totals), "people": len({k[0] for k in totals})}
 
 
 

@@ -5302,3 +5302,20 @@ a.xs-rec:not(.is-changed) { font-weight: 600; }
 .xs-savebar { position: sticky; bottom: 0; z-index: 5; display: flex; justify-content: flex-end; align-items: center; gap: 12px;
   flex-wrap: wrap; margin: 14px 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px;
   background: var(--bg, var(--panel, #fff)); box-shadow: 0 -4px 16px rgba(0,0,0,.06); }
+
+/* FCLM streams: a long, editable table inside the sync card. */
+.fsync-streams { margin-top: 12px; }
+.fsync-streams > summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.fsync-stream-table input[type=text] { width: 100%; min-width: 9ch; }
+.fsync-stream-table td { vertical-align: top; }
+.fsync-stream-table td .xi-dim, .fsync-stream-table td .fsync-warn { display: block; font-size: 11px; margin-top: 2px; }
+.fsync-stream-table tr.is-new td { background: rgba(127,138,153,.04); }
+.fsync-streams-form { margin-top: 10px; }
+.fsync-streams-form textarea { width: 100%; }
+.fsync-streams-form .xc-actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.fsync-streams-form .xc-actions .xs-check { white-space: normal; }
+.fsync-streams-form input[type=file] { max-width: 100%; }
+/* 140-odd editable rows: the table scrolls in its own box, so the save
+   button and the rest of the Data Upload tab stay within reach. */
+.fsync-streams .dash-table-scroll { max-height: 520px; overflow: auto; }
+.fsync-stream-table thead th { position: sticky; top: 0; background: var(--bg, var(--panel, #fff)); z-index: 1; }

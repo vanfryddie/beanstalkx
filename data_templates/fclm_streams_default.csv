@@ -1,0 +1,139 @@
+process_id,process_name,function_id,function_name,job
+1003051,Sort-Flow,4300034944,AFE1 Induct,AFE - Induct
+1003051,Sort-Flow,4300034935,AFE 1 Rebin,AFE - Rebin
+1002969,Chuting,4300008648,Scan Verify AFE,AFE - Multipack
+1003029,Gift-Wrap,4300010638,Pack HandTape,AFE - Gift Wrap
+1003029,Gift-Wrap,4300018879,Pack Multis HandTape,AFE - Gift Wrap
+1002994,Pack Support,4300010627,AFE Water Spider,AFE - Water Spider
+1002994,Pack Support,4300010621,Process Guide PackMu,AFE - Process Guide
+1002994,Pack Support,4300000881,SLAM Operator,AFE - SLAM Ops
+1003001,Pick,4300018936,Pick To Rebin,RSP - Pick To Rebin
+1002991,Pack Multis,4300014823,Pack Merge,RSP - Multipack
+1002991,Pack Multis,4300010629,Pack Kaizen 1,RSP - Multipack
+1002991,Pack Multis,4300010630,Pack Kaizen 2,RSP - Multipack
+1002994,Pack Support,1583889000982,P2R Waterspider,RSP - Pack Waterspider
+1002993,Pack Singles,4300008653,Scan Verify Small,SM MIX
+1002993,Pack Singles,4300032977,Slam At Pack,OB - PCNS
+1002993,Pack Singles,4300008655,Scan Verify Large,SP - SM2
+1002993,Pack Singles,4300008654,Scan Verify Medium,SP - SM1
+1002989,Pack - Lev/Autofold,1678919689529,SmartPaper,SP - Auto SLAM
+1002994,Pack Support,4300006721,Pack Singles WtrSpdr,SP - Waterspider
+1002994,Pack Support,4300006628,Buffer Operator,SP - Buffer Operator
+1002994,Pack Support,4300010622,Process Guide PackSi,SP - Process Guide
+1003001,Pick,4300016826,MultiLowDensityPick,RSP - AR Pick
+1003001,Pick,4300000184,RF Pick,RSP - AR Pick
+1003001,Pick,4300012734,MultiFlow Picking,RSP - AR Pick
+1002976,Each Transfer In,4300034958,Stow Each Nike,RSP - Stow
+1002976,Each Transfer In,4300035072,Stow Each Nike Light,RSP - Quantity Stow
+1003017,Stow to Prime Spt,4300008576,Cart Handler Stow,RSP - Cart Runner
+1003020,Transfer In Support,4300008573,Cart Handler Trans,RSP - Cart Runner
+1003020,Transfer In Support,4300006639,Cart/Pallet Builder,RSP - Cart Runner
+1003049,Pick Support,4300000171,Tote Replenishment,RSP - Cart Runner
+1003049,Pick Support,4300008660,Tote Replenishment,RSP - PG
+1003012,RSR Support,4300035054,AR Floor Cleaning,RSP - AFM
+1003019,Transfer In Dock,4300016857,Decant,IB - Decant
+1003019,Transfer In Dock,1586283248701,Pallet_decant_split,IB - PAX
+1003020,Transfer In Support,1749121619832,TSI Fluid Unload Sup,IB - Line Loader
+1002971,Cubiscan,4300000272,Cubiscan,IB - Cubiscan
+1003002,Prep Recorder,4300000199,Prep Receive,IB - Prep Receive
+1003002,Prep Recorder,4300002305,Prep Stickering,IB - Prep Receive
+1003020,Transfer In Support,4300006845,TransferIn DockClerk,IB - Dock Clerk
+1003020,Transfer In Support,4300006847,TransferIn Transport,IB - PIT Driver
+1003010,Receive Dock,1597872921763,Receive Dock TDR,IB - Indoor Marshal
+1003028,Facility,4300032932,Tote Prep,IB - Collections
+1003020,Transfer In Support,4300006846,TransferIn ToteStkng,IB - Receive WS
+1003033,Receive-Support,4300008689,Rcv WaterSpider,IB - Receive WS
+1003020,Transfer In Support,4300016859,Line Load Injection,IB - Kickout
+1002985,OB Problem Solve,4300000109,Scan Packages,OBPS
+1002985,OB Problem Solve,4300035048,Damages,OBPS
+1002985,OB Problem Solve,1652303098884,OB Psolve Trainee,OBPS
+1002985,OB Problem Solve,4300006738,Pick Problem Solve,OBPS
+1002985,OB Problem Solve,1559594716787,Pack from POPS,OBPS
+1002985,OB Problem Solve,1551921952268,POPS Runner,RSP - POPS Runner
+1002985,OB Problem Solve,1551921936018,POPS Overage,OBPS
+1002985,OB Problem Solve,1551921958754,POPS Collector,OBPS
+1002985,OB Problem Solve,1551921928211,POPS Check In,OBPS
+1002985,OB Problem Solve,4300006807,Ship Problem Solve,OBPS
+1002985,OB Problem Solve,1661874835883,Ship Psolve Trainee,OBPS
+1002985,OB Problem Solve,4300006716,Pack Problem Solve,OBPS
+1002985,OB Problem Solve,1595513074861,Sort_Tray_Kickout,OBPS
+1002985,OB Problem Solve,1554358379436,Tote Jackpot,OBPS
+1720696278899,Induct,4300016772,Flat Inductor,Ship - Flat Induct
+1720696361503,Fluid Load,4300016778,Fluid Loader,Ship - Fluid Loading
+1720696420654,Container Build,4300035066,Auto Cont. Builder,Ship - Dock Support
+1720696420654,Container Build,4300035053,Manual Cont. Builder,Ship - Dock Support
+1720696440847,Container Move,1628282722429,Bag Waterspider,Ship - Waterspider
+1720696440847,Container Move,4300035056,Flat Waterspider,Ship - Waterspider
+1720696440847,Container Move,1628282674187,Flat Wing,Ship - Waterspider
+1720696440847,Container Move,1628282534694,Ship Waterspider,Ship - Waterspider
+1720696466399,Container Load,4300035070,Container Loader,Ship - Fluid Loading
+1002976,Each Transfer In,4300006804,Ship Ambassador,Ship - Instructor
+1720696536911,Ship Dock Support,1618609838379,FSRI Operator,FSRI Operator
+1720696490798,Ship Problem Solve,4300035060,Jackpot Operator,Ship - Jackpot Operator
+1003023,Transfer Out Lead/PA,4300006843,Transfer Out Lead/PA,Ship - Lead
+1002976,Each Transfer In,4300035070,Pallet Loader,Ship - Palletize
+1720696536911,Ship Dock Support,4300010624,Process Guide Ship,Ship - Process Guide
+1720696536911,Ship Dock Support,1661876355618,TDR Op PeerTrn,Ship - Instructor
+1720696536911,Ship Dock Support,1661876311970,TDR Op Trainee,Ship - TDR Operator
+1720696536911,Ship Dock Support,4300035059,TDR Operator,Ship - TDR Operator
+1002976,Each Transfer In,4300010624,Process Guide Ship,Ship - Process Guide
+1002987,Outbound Lead/PA,4300006806,Ship Lead/PA,Ship - Ship Lead
+1720696516084,Ship Dock Lead/PA,4300000289,Ship Clerk,Ship - Ship Clerk
+1002976,Each Transfer In,4300000137,Shipping,Ship - Shipping
+1003015,Sort-Batch,4300000714,Sort Totes,Ship - Tote Loading
+1003030,IC-QA-CS,4300002411,Amnesty,ICQA - Amnesty
+1003030,IC-QA-CS,1667393843960,Andon Bin Chk WAVE,ICQA - Andon
+1003030,IC-QA-CS,4300002532,Audits,ICQA - Audit
+1003030,IC-QA-CS,4300008695,Audits - Special,ICQA - Audit
+1003030,IC-QA-CS,4300008708,CentDefectCtrl,ICQA - Defects
+1003030,IC-QA-CS,4300000682,Damage Processing,ICQA - Damage Processing
+1003030,IC-QA-CS,1627509450342,EU_Damage_Collection,ICQA - Damage Collection
+1003030,IC-QA-CS,4300026904,Exp Date Audit,ICQA - Audit
+1003030,IC-QA-CS,4300006875,ICQA 5S,ICQA - 5S
+1003030,IC-QA-CS,4300006682,ICQA Admin,ICQA - Admin
+1003030,IC-QA-CS,4300000117,ICQA Ambassador,ICQA - Ambassador
+1003030,IC-QA-CS,1661960968182,ICQA Audit PeerTrn,ICQA - Audit Peer Trainer
+1003030,IC-QA-CS,1727177243945,ICQA PS Receive,ICQA - PS Receive
+1003030,IC-QA-CS,1727177307264,ICQA PS Sort,ICQA - PS Sort
+1003030,IC-QA-CS,1727177202116,ICQA PS Stow,ICQA - PS Stow
+1003030,IC-QA-CS,1727177274923,ICQA PS Tickets,ICQA - PS Tickets
+1003030,IC-QA-CS,4300000116,ICQA Training,ICQA - Training
+1003030,IC-QA-CS,4300002298,Lead/PA - QA,ICQA - Lead/PA
+1003030,IC-QA-CS,4300014786,Other Library Deep,ICQA - Library Deep
+1003030,IC-QA-CS,4300014798,Other Other,ICQA - Other
+1003030,IC-QA-CS,4300014789,Other Pallet Single,ICQA - Pallet Single
+1003030,IC-QA-CS,4300000345,Problem Solving,ICQA - Problem Solving
+1003030,IC-QA-CS,4300002534,Research,ICQA - Research
+1003030,IC-QA-CS,4300014807,SBC - Library Deep,ICQA - SBC
+1003030,IC-QA-CS,4300014819,SBC - Other,ICQA - SBC
+1003030,IC-QA-CS,4300014810,SBC - Pallet Single,ICQA - SBC
+1003030,IC-QA-CS,4300020901,Simple Record Count,ICQA - SBC
+1003030,IC-QA-CS,4300000123,Training,ICQA - Training
+1003059,V-Returns Support,1617058722917,Liquidation FRACS,VRET - Liquidation
+1003059,V-Returns Support,4300000369,Liquidations,VRET - Liquidation
+1003059,V-Returns Support,4300016760,Process Guide V-Ret,VRET - Process Guide
+1003059,V-Returns Support,4300014827,Rebin FRACS,VRET - Rebin
+1003059,V-Returns Support,4300000109,Scan Packages,VRET - Pack
+1003059,V-Returns Support,4300008681,Sticker Removal,VRET - Removal
+1003059,V-Returns Support,1617058569613,Tote Wrangle FRACS,VRET - Wrangle
+1003059,V-Returns Support,4300006858,V-Returns Lead/PA,VRET - Lead
+1003059,V-Returns Support,4300014742,VR Tote Sortation,VRET - Wrangle
+1003059,V-Returns Support,4300010653,Vreturns WaterSpider,VRET - Waterspider
+1003056,V-Returns Pack,1552964905807,Pack FracsDestroy,VRET - Pack
+1003056,V-Returns Pack,1552965000376,Pack FracsLIQN,VRET - Pack
+1003056,V-Returns Pack,4300016814,Pack FracsLTL,VRET - Pack
+1003056,V-Returns Pack,1552964965999,Pack FracsMultis,VRET - Pack
+1003056,V-Returns Pack,1552965019874,Pack FracsRemovals,VRET - Pack
+1003056,V-Returns Pack,1626473998247,V-Returns Pack LTL,VRET - Pack
+1003022,Transfer Out Dock,1596822233209,Dock Pallet Loader,TSO - Associate
+1003022,Transfer Out Dock,4300002549,Outbound Dock Crew,TSO - Associate
+1003022,Transfer Out Dock,4300034932,Pallet Banding,TSO - Associate
+1003022,Transfer Out Dock,4300006848,TransferOut DockCrew,TSO - Associate
+1003022,Transfer Out Dock,4300001083,Truck Loader,TSO - Associate
+1003021,Transfer Out,4300032947,Fluid Load - Case,TSO - Associate
+1003021,Transfer Out,4300032948,Fluid Load - Tote,TSO - Associate
+1003021,Transfer Out,4300032949,Palletize - Tote,TSO - Associate
+1003021,Transfer Out,4300032979,Robotic Water Spider,TSO - Associate
+1003021,Transfer Out,4300032978,Robotics Operator,TSO - Associate
+1003021,Transfer Out,4300006850,TransferOut Training,TSO - Associate
+1003021,Transfer Out,4300006861,Water Spider,TSO - Associate

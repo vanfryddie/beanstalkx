@@ -227,6 +227,22 @@ holds a Midway session.
   button on L&D Settings. A test that injects the script by hand cannot
   see that; `test_fclm_sync.py` checks the served @match lines against
   the pages the sync is used from.
+- **A process is a set of FCLM streams** (`fclm_streams`: process path id +
+  function id → LDIS process; seeded from the site's labour-tool mapping,
+  `data_templates/fclm_streams_default.csv`; edited on Data Upload, or
+  replaced by a pasted CSV or the tool's SQL).
+  - The name alone is not enough: "Scan Packages" is OBPS under one path
+    and VRET packing under another.
+  - The sync reads every path the map names (`fclm_read_processes`). The
+    built-in list had none of the Ship Dock paths, so those standards
+    showed no volume.
+  - Raw rows are kept per stream (`fclm_stream_rows`, `fclm_ppr_raw`).
+    Associate day, process day and associate week are derived from them
+    (`_derive_fclm_day` / `_derive_fclm_week`). A map change is applied to
+    stored history by `reapply_fclm_streams`, without reading FCLM again.
+  - Seeded labels reuse the names LDIS already matches on (standards,
+    internal targets, ambassador processes) so switching does not empty
+    the Standards tab.
 - **FCLM keeps intraday detail for about five weeks.** Older days asked
   for as an intraday window came back empty, were logged "empty" and were
   read again every run, so history stopped at 26 October. Days past

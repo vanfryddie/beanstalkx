@@ -1,0 +1,59 @@
+{#- Which FCLM streams — process path + function — make up which LDIS
+    process. One LDIS process can be fed from several paths and functions,
+    and one function name can mean different work under different paths,
+    so the pair is the key. Edited in place (one save), or replaced by a
+    pasted or uploaded mapping; the stored history is attributed again on
+    every save. -#}
+{% set rows = fclm_streams or [] %}
+<details class="fsync fsync-streams" id="fclm-streams" {{ 'open' if fclm_unmapped }}>
+  <summary><strong>FCLM streams → processes</strong>
+    <span class="xi-dim">{{ rows | length }} streams in {{ rows | map(attribute='process') | unique | list | length }} processes,
+      from {{ rows | map(attribute='process_id') | unique | list | length }} process paths{% if fclm_unmapped %} ·
+      <span class="fsync-warn">{{ fclm_unmapped | length }} recent stream{{ 's' if fclm_unmapped | length != 1 }} not mapped</span>{% endif %}</span></summary>
+  <p class="xi-note">FCLM books hours to a process path and a function within it. Each row says which LDIS process
+    those hours count as; several rows can feed one process. The sync reads every process path named here.
+    Saving attributes all stored FCLM history again with the new map and rebuilds trained status — no re-read needed
+    for days read since streams were stored.</p>
+  {% if fclm_unmapped %}
+  <p class="fsync-warn">Read in the last five weeks but not mapped (counted under their own function name until they are):
+    {% for u in fclm_unmapped[:8] %}{{ u.function_name }} [{{ u.process_id }}/{{ u.function_id }}] {{ u.hours | round | int }} h{{ '; ' if not loop.last }}{% endfor %}{{ '…' if fclm_unmapped | length > 8 }}</p>
+  {% endif %}
+  <form method="POST" action="{{ url_for('fclm_streams_save') }}" class="fsync-streams-form">
+    <input type="hidden" name="stream_rows" value="{{ rows | length + 3 }}">
+    <datalist id="fclm-processes">{% for p in rows | map(attribute='process') | unique | sort %}<option value="{{ p }}">{% endfor %}</datalist>
+    <div class="dash-table-scroll">
+      <table class="xm-table fsync-stream-table">
+        <thead><tr><th scope="col">Process path</th><th scope="col">Function</th><th scope="col">Job (source)</th>
+          <th scope="col">Counts as LDIS process</th><th scope="col">Remove</th></tr></thead>
+        <tbody>
+          {% for i in range(rows | length + 3) %}
+          {% set r = rows[i] if i < rows | length else none %}
+          <tr class="{{ 'is-new' if not r }}">
+            <td><input type="text" name="pid_{{ i }}" value="{{ r.process_id if r else '' }}" inputmode="numeric" size="10" aria-label="Process path id" placeholder="{{ 'path id' if not r }}">
+              <input type="hidden" name="pname_{{ i }}" value="{{ r.process_name if r else '' }}">
+              <span class="xi-dim">{{ r.process_name if r else '' }}</span></td>
+            <td><input type="text" name="fid_{{ i }}" value="{{ r.function_id if r else '' }}" inputmode="numeric" size="12" aria-label="Function id" placeholder="{{ 'function id' if not r }}">
+              <input type="hidden" name="fname_{{ i }}" value="{{ r.function_name if r else '' }}">
+              <span class="xi-dim">{{ r.function_name if r else '' }}</span>
+              {% if r and (r.process_id, r.function_id) in fclm_stream_conflicts %}<span class="fsync-warn">also given to {{ fclm_stream_conflicts[(r.process_id, r.function_id)] | join(', ') }} in the source — kept here as {{ r.job }}</span>{% endif %}</td>
+            <td><input type="text" name="job_{{ i }}" value="{{ r.job if r else '' }}" aria-label="Job"></td>
+            <td><input type="text" name="process_{{ i }}" value="{{ r.process if r else '' }}" list="fclm-processes" aria-label="LDIS process"></td>
+            <td>{% if r %}<label class="xs-check"><input type="checkbox" name="remove_{{ i }}" value="1"> remove</label>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="xc-actions"><button class="btn btn-gold btn-sm" type="submit">Save the map</button></div>
+  </form>
+  <form method="POST" action="{{ url_for('fclm_streams_save') }}" enctype="multipart/form-data" class="fsync-streams-form">
+    <label class="xs-wide">Or paste a mapping — a CSV with process_id, function_id and job (or process) columns, or the labour tool's SQL
+      <textarea name="paste" rows="3" placeholder="process_id,process_name,function_id,function_name,job"></textarea></label>
+    <div class="xc-actions">
+      <input type="file" name="file" accept=".csv,.txt,.sql" aria-label="Mapping file">
+      <label class="xs-check"><input type="radio" name="mode" value="replace" checked> replace the map</label>
+      <label class="xs-check"><input type="radio" name="mode" value="add"> add to it (same stream: the new one wins)</label>
+      <button class="btn btn-ghost btn-sm" type="submit">Load</button>
+    </div>
+  </form>
+</details>

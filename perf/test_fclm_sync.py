@@ -99,6 +99,9 @@ with sync_playwright() as p:
 
 want = expected_rollup()
 check("every person in the three-row-header rollup is read", len(rollup) == len(want) == 6, (len(rollup), len(want)))
+check("with the function's id, which the stream map is keyed on",
+      {r.get("function_id") for r in rollup if r["function_name"] == "Stow Each Nike"} == {"4300034958"},
+      {(r["function_name"], r.get("function_id")) for r in rollup})
 by_key = {(r["employee_id"], r["function_name"]): r for r in rollup}
 check("each person's paid hours are the Total column (the old reader found none)",
       all(abs((by_key.get((w["employee_id"], w["function"])) or {}).get("paid_hours", -1) - w["hours"]) < 1e-6 for w in want),
@@ -164,11 +167,11 @@ db.init_db()
 def wipe():
     conn = db.get_db()
     for table in ("employee_roster", "associate_day", "associate_week", "process_volume", "fclm_sync_log",
-                  "xt_hours", "shift_calendar"):
+                  "xt_hours", "shift_calendar", "fclm_streams", "fclm_stream_rows", "fclm_ppr_raw"):
         conn.execute(f"DELETE FROM {table}")
-    conn.execute("DELETE FROM app_settings WHERE key IN (?, ?, ?, ?, ?, ?)",
+    conn.execute("DELETE FROM app_settings WHERE key IN (?, ?, ?, ?, ?, ?, ?)",
                  ("fclm_sync_settings", "fclm_ppr_map", "xt_function_process_map", "fclm_week_state",
-                  "fclm_area_departments", "fclm_intraday_horizon"))
+                  "fclm_area_departments", "fclm_intraday_horizon", "fclm_streams_seeded"))
     conn.commit()
     conn.close()
 
@@ -239,7 +242,8 @@ check("each person sits on their own shift, from their shift pattern",
 check("FCLM function names land on the Hours on Function processes",
       {a["process"] for a in assoc} >= {"Stow Each Nike", "Stow Each Nike Light"})
 check("an FCLM function with no process is kept under its own name and reported",
-      any(a["process"] == "Mystery Function" for a in assoc) and "Mystery Function" in result["unmapped_functions"])
+      any(a["process"] == "Mystery Function" for a in assoc)
+      and any(x.startswith("Mystery Function") for x in result["unmapped_functions"]), result["unmapped_functions"])
 cara = sum(a["hours"] for a in assoc if a["employee_login"] == "zqcara")
 want_cara = sum(w["hours"] for w in want if w["employee_id"] == "900000003")
 check("hours are carried exactly", abs(cara - want_cara) < 0.02, (cara, want_cara))
@@ -371,7 +375,7 @@ def matched(script, url):
 for page in ("/ld-management/settings", "/ld-management/cross-training", "/overview", "/scorecards"):
     check(f"the served script is injected on {page}", matched(served, "http://localhost" + page))
 check("the served reader knows where to post", "/fclm/sync/plan" in served and "/fclm/sync/day" in served
-      and "__LDIS_FCLM" not in served and "1.4.0-" in served)
+      and "__LDIS_FCLM" not in served and "1.5.0-" in served)
 
 print("\n3b. Hours on Function, derived from FCLM")
 P = db.fclm_proficiency
@@ -622,7 +626,101 @@ check("the day route passes the span and checks the dates too", r.status_code ==
       and r.get_json()["status"] == "wrong_span", r.get_json())
 served = client().get("/floor/provider.user.js").get_data(as_text=True)
 check("the served reader reads old days by day and says which span it used",
-      "rollupDayUrl" in served and "body.span" in served and "@version      1.4.0" in served)
+      "rollupDayUrl" in served and "body.span" in served and "@version      1.5.0" in served)
+
+print("\n3e. One process, several FCLM streams")
+# The site's labour tool maps each process path + function to a job, and
+# a job can take several of them. Keyed by the name alone, "Scan Packages"
+# under OB Problem Solve and under V-Returns Support were one process.
+wipe()
+db.set_current_site(SITE)
+db.record_fclm_roster(roster, taken_by="test")
+streams = db.get_fclm_streams()
+smap = db.fclm_stream_map()
+check("the map is seeded from the labour tool's mapping: 138 streams from 36 process paths",
+      len(streams) == 138 and len({r["process_id"] for r in streams}) == 36, (len(streams), len({r["process_id"] for r in streams})))
+check("several streams make one process: RF Pick, MultiLowDensityPick and MultiFlow Picking",
+      smap[("1003001", "4300000184")] == smap[("1003001", "4300016826")] == smap[("1003001", "4300012734")])
+check("and one function name under two paths is two processes (OBPS and VRET packing)",
+      smap[("1002985", "4300000109")] != smap[("1003059", "4300000109")])
+check("a stream the source gave to two jobs keeps the first, and the page can say so",
+      next(r for r in streams if r["process_id"] == "1002994" and r["function_id"] == "4300010621")["job"]
+      == "AFE - Process Guide" and ("1002994", "4300010621") in db.FCLM_STREAM_SEED_CONFLICTS)
+labelled = db.label_fclm_jobs([dict(r, process=None) for r in streams if r["job"] == "RSP - AR Pick"], {"pick": "Pick"})
+check("a job is called by the name LDIS already uses for it, so the standards still match",
+      {r["process"] for r in labelled} == {"Pick"})
+read = {p["process_id"] for p in db.fclm_read_processes()}
+check("the sync reads every path the map names, the Ship Dock ones included",
+      {"1720696278899", "1720696536911", "1003029", "1003030"} <= read and "1002993" in read)
+DAY3 = (date.today() - timedelta(days=3)).isoformat()
+emp = roster[0]["employee_id"]
+stream_rows = [{"employee_id": emp, "process_id": "1002985", "function_id": "4300000109", "function_name": "Scan Packages",
+                "paid_hours": 3.0, "units": 300},
+               {"employee_id": emp, "process_id": "1003059", "function_id": "4300000109", "function_name": "Scan Packages",
+                "paid_hours": 2.0, "units": 100},
+               {"employee_id": emp, "process_id": "1003001", "function_id": "4300000184", "function_name": "RF Pick",
+                "paid_hours": 1.0, "units": 90},
+               {"employee_id": emp, "process_id": "1003001", "function_id": "4300012734", "function_name": "MultiFlow Picking",
+                "paid_hours": 2.0, "units": 210},
+               {"employee_id": emp, "process_id": "1999999", "function_id": "4399999999", "function_name": "Brand New Thing",
+                "paid_hours": 1.5, "units": 0}]
+
+
+def day_processes(d):
+    conn = db.get_db()
+    out = {r["process"]: (r["hours"], r["units"]) for r in conn.execute(
+        "SELECT process, SUM(hours) AS hours, SUM(units) AS units FROM associate_day WHERE work_date = ? GROUP BY process",
+        (d,)).fetchall()}
+    conn.close()
+    return out
+
+
+res = db.record_fclm_day(DAY3, stream_rows, [], [], taken_by="test")
+got = day_processes(DAY3)
+pick = smap[("1003001", "4300000184")]
+check("a day is attributed stream by stream: the two Pick streams add up, the two Scan Packages stay apart",
+      got.get(pick) == (3.0, 300.0) and got.get(smap[("1002985", "4300000109")]) == (3.0, 300.0)
+      and got.get(smap[("1003059", "4300000109")]) == (2.0, 100.0), got)
+check("a stream the map does not have counts under its own name, and is listed to be mapped",
+      "Brand New Thing" in got and any(u["function_id"] == "4399999999" for u in db.fclm_unmapped_streams())
+      and res["by_stream"] == 4, res)
+c = client()
+r = c.post("/fclm/streams", data={"mode": "add", "paste": f"process_id,function_id,job,process\n1999999,4399999999,New - Thing,{pick}"},
+           follow_redirects=True)
+check("a mapping pasted as CSV is added, and the day already read is attributed again without reading FCLM",
+      "Stream map saved: 139 streams" in r.get_data(as_text=True) and day_processes(DAY3).get(pick) == (4.5, 300.0)
+      and "Brand New Thing" not in day_processes(DAY3), day_processes(DAY3))
+streams = db.get_fclm_streams()
+form = {"stream_rows": str(len(streams))}
+for i, row in enumerate(streams):
+    form.update({f"pid_{i}": row["process_id"], f"fid_{i}": row["function_id"], f"job_{i}": row["job"],
+                 f"process_{i}": "Pick Multiflow" if row["function_id"] == "4300012734" else row["process"],
+                 f"pname_{i}": row["process_name"] or "", f"fname_{i}": row["function_name"] or ""})
+    if row["function_id"] == "4399999999":
+        form[f"remove_{i}"] = "1"
+c.post("/fclm/streams", data=form)
+got = day_processes(DAY3)
+check("edited in the table and saved once: a stream moved to its own process, one removed, history redone",
+      got.get("Pick Multiflow") == (2.0, 210.0) and got.get(pick) == (1.0, 90.0) and "Brand New Thing" in got, got)
+before = len(db.get_fclm_streams())
+r = c.post("/fclm/streams", data={"stream_rows": "1", "pid_0": "abc", "fid_0": "1", "process_0": "X"}, follow_redirects=True)
+check("a row without numeric ids is refused, and nothing is changed",
+      "needs a process path id" in r.get_data(as_text=True) and len(db.get_fclm_streams()) == before)
+sql = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data_templates",
+                        "fclm_streams_default.csv")).read()
+check("the default mapping ships as a CSV the page can load back", sql.startswith("process_id,process_name,function_id"))
+r = c.post("/fclm/streams", data={"mode": "replace", "paste": (
+    "SELECT (SELECT labor_warehouse_id FROM params) AS warehouse_id, '1003001' as process_id, 'Pick' AS process_name, "
+    "'4300000184' AS function_id, 'RF Pick' AS function_name ,'1003001---4300000184' AS unique_key ,'RSP - AR Pick' AS short_job_name\n"
+    "UNION ALL SELECT (SELECT labor_warehouse_id FROM params) AS warehouse_id, '1003001' as process_id, 'Pick' AS process_name, "
+    "'4300000184' AS function_id, 'RF Pick' AS function_name ,'1003001---4300000184' AS unique_key ,'RSP - Other' AS short_job_name")},
+    follow_redirects=True)
+check("the labour tool's SQL is read as it is, and a stream given to two jobs is reported",
+      "Stream map saved: 1 streams" in r.get_data(as_text=True) and "given to more than one job" in r.get_data(as_text=True))
+html = c.get("/ld-management/settings?tab=data").get_data(as_text=True)
+check("the Data Upload tab shows the map, editable, with one save", 'id="fclm-streams"' in html and 'name="pid_0"' in html
+      and "Save the map" in html)
+wipe()
 
 print("\n4. The whole loop, in a browser")
 wipe()
@@ -715,7 +813,7 @@ with sync_playwright() as p:
 srv.shutdown()
 check("the reader ran without a page error", not errors, errors[:2])
 check("the Data Upload card finds the installed script and names its version",
-      "is installed in this browser" in presence and "1.4.0-" in presence, presence)
+      "is installed in this browser" in presence and "1.5.0-" in presence, presence)
 check("Sync now, pressed while the automatic run is reading, is answered at once that it is already reading",
       len(acks) == 1 and acks[0].get("running") is True, acks)
 check("and the card shows that, or the progress after it — never 'no answer'",
@@ -748,7 +846,7 @@ check("it read each PPR first, and skipped the process paths it showed no work o
 check("so FCLM was asked for one PPR per day or week, one rollup per working path, and the roster once",
       sum("employeeRoster" in u for u in asked) == 1
       and sum("processPathRollup" in u for u in asked) == len(results)
-      and sum("functionRollup" in u for u in asked) == len(results) * len(db.get_floor_processes()) - skipped,
+      and sum("functionRollup" in u for u in asked) == len(results) * len(db.fclm_read_processes()) - skipped,
       (len(asked), skipped))
 check("and each read reports what it cost", all((x.get("timing") or {}).get("reports") for x in results))
 check("and nothing but FCLM", all(u.startswith("https://fclm-portal.amazon.com/") for u in asked))
