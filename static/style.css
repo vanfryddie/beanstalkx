@@ -4728,6 +4728,8 @@ html[data-theme="light"] .tr-note { background: rgba(0,0,0,.035); }
 .sh-hint { margin: 10px 0 0; max-width: 80ch; font-size: 11.5px; line-height: 1.55; color: var(--text-lo); }
 .sh-actions { display: flex; gap: 10px; margin-top: 14px; }
 .sh-unmapped th[scope="row"] { box-shadow: inset 2px 0 0 rgba(255,159,10,.7); }
+/* A code SSPOT does not schedule: another function's, said quietly, not flagged. */
+.sh-other { display: block; margin-top: 2px; font-family: var(--font, inherit); font-size: 11px; font-weight: 400; color: var(--text-lo); white-space: normal; max-width: 26ch; }
 .sh-preview th.num, .sh-preview td { padding-left: 4px; padding-right: 4px; font-size: 10.5px; }
 .sh-preview th.is-today, .sh-preview td.is-today { background: rgba(41,151,255,.1); }
 .sh-cell { color: transparent; }

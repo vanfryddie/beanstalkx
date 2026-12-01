@@ -2481,6 +2481,8 @@ def init_db():
             hours REAL,
             source TEXT,
             uploaded_at TEXT,
+            break_minutes REAL,
+            gross_hours REAL,
             PRIMARY KEY (cohort, work_date)
         );
         CREATE INDEX IF NOT EXISTS idx_shift_calendar_code ON shift_calendar(shift_code, work_date);
@@ -2670,6 +2672,10 @@ def init_db():
             ("process_volume", "plan_rate", "REAL"),
             ("process_volume", "department", "TEXT"),
             ("process_volume", "plan_units", "REAL"),
+            # SSPOT can carry break times; paid hours are the shift less
+            # its unpaid breaks, and the gross span is kept beside them.
+            ("shift_calendar", "break_minutes", "REAL"),
+            ("shift_calendar", "gross_hours", "REAL"),
         ]:
             if USE_POSTGRES:
                 # Postgres supports IF NOT EXISTS directly — no exception
@@ -4421,8 +4427,8 @@ def sspot_shift_patterns():
     would be stated as fact on every date it reached."""
     conn = get_db()
     try:
-        rows = conn.execute("SELECT shift_code, shift, work_date, start_at, end_at, hours FROM shift_calendar "
-                            "WHERE shift_code IS NOT NULL AND shift_code <> ''").fetchall()
+        rows = conn.execute("SELECT shift_code, shift, work_date, start_at, end_at, hours, break_minutes "
+                            "FROM shift_calendar WHERE shift_code IS NOT NULL AND shift_code <> ''").fetchall()
     except Exception:
         rows = []
     finally:
@@ -4439,7 +4445,8 @@ def sspot_shift_patterns():
         entry["hours"][day][r["hours"]] += 1
         entry["shift"][r["shift"]] += 1
         if r["start_at"] and r["end_at"]:
-            entry["times"][weekday][(r["start_at"][11:16], r["end_at"][11:16], r["hours"])] += 1
+            entry["times"][weekday][(r["start_at"][11:16], r["end_at"][11:16], r["hours"], r["break_minutes"])] += 1
+        entry["breaks"] = entry.get("breaks") or r["break_minutes"] is not None
     patterns = {}
     for code, entry in raw.items():
         dates = {day: _most_common(hours) for day, hours in entry["hours"].items()}
@@ -4475,9 +4482,9 @@ def sspot_shift_patterns():
         shift = _most_common(entry["shift"]) or _derive_shift(code)
         days = []
         for wd in range(7):
-            start, end, hours = _most_common(entry["times"][wd]) or (None, None, None)
+            start, end, hours, unpaid = _most_common(entry["times"][wd]) or (None, None, None, None)
             days.append({"weekday": wd, "name": WEEKDAYS[wd], "short": WEEKDAY_SHORT[wd],
-                         "start_time": start, "end_time": end, "unpaid_break_minutes": 0,
+                         "start_time": start, "end_time": end, "unpaid_break_minutes": int(unpaid or 0),
                          "hours": (hours or 0.0) if typical[wd] else 0.0})
         worked = [d for d in days if d["hours"]]
         time_set = {"id": None, "name": "SSPOT", "shift": shift, "note": None, "source": "sspot", "days": days,
@@ -4490,6 +4497,7 @@ def sspot_shift_patterns():
                                "off": [WEEKDAY_SHORT[i] for i, w in enumerate(typical) if not w]}]}
         patterns[code] = {
             "code": code, "shift": shift, "dates": dates, "first_day": lo, "last_day": hi,
+            "breaks": bool(entry.get("breaks")),
             "time_set": time_set, "rotation": rotation,
             # Measured over the weeks the calendar covers whole, not the
             # typical week: a code on six days one week and four the next
@@ -4713,17 +4721,53 @@ def shift_coverage():
     codes = get_shift_codes()
     configured = {c["code"] for c in codes if c.get("time_set")}
     from_sspot = {c["code"] for c in codes if c.get("source") == "sspot"}
-    total_people = sum(seen.values())
-    covered = sum(n for code, n in seen.items() if code in configured)
     spans = [(c["sspot"]["first_day"], c["sspot"]["last_day"]) for c in codes if c.get("sspot")]
+    with_breaks = any(c["sspot"]["breaks"] for c in codes if c.get("sspot") and c["code"] in seen)
+    # SSPOT schedules operations only. RME, IT, HR, facilities and most of
+    # management run codes of their own that it never lists, so once a
+    # calendar is loaded a code it does not know — and nobody has set by
+    # hand — is another function's, not a gap. Counted as gaps, they held
+    # the site at 95% and named a page of maintenance codes as "not
+    # mapped". Their roles are shown so an operations code that SSPOT
+    # really is missing can be spotted, and set by hand.
+    other = set(seen) - configured if spans else set()
+    roles = shift_code_roles(other) if other else {}
+    ops = {code: n for code, n in seen.items() if code not in other}
+    total_people = sum(ops.values())
+    covered = sum(n for code, n in ops.items() if code in configured)
+    titles = Counter()
+    for code in other:
+        titles.update(roles.get(code) or {})
     return {
         "codes_from_sspot": len(from_sspot & set(seen)), "codes_by_hand": len((configured - from_sspot) & set(seen)),
         "sspot_first": min((a for a, _b in spans), default=None), "sspot_last": max((b for _a, b in spans), default=None),
-        "codes_seen": len(seen), "codes_configured": len(configured & set(seen)),
-        "codes_unconfigured": sorted(set(seen) - configured),
+        "codes_seen": len(ops), "codes_configured": len(configured & set(ops)),
+        "codes_unconfigured": sorted(set(ops) - configured),
         "people": total_people, "people_covered": covered,
         "pct": round(100 * covered / total_people, 1) if total_people else None,
+        "other_codes": sorted(other), "other_people": sum(seen[c] for c in other),
+        "other_roles": roles, "other_titles": titles.most_common(5), "sspot_breaks": with_breaks,
     }
+
+
+@request_memoize
+def shift_code_roles(codes):
+    """{code: {job title: people}} from the roster, active people only."""
+    wanted = {(c or "").strip().upper() for c in codes}
+    conn = get_db()
+    try:
+        rows = conn.execute("SELECT shift_pattern, job_title, status FROM employee_roster "
+                            "WHERE shift_pattern IS NOT NULL AND shift_pattern <> ''").fetchall()
+    except Exception:
+        rows = []
+    finally:
+        conn.close()
+    roles = defaultdict(Counter)
+    for r in rows:
+        code = (r["shift_pattern"] or "").strip().upper()
+        if code in wanted and (r["status"] or "active").strip().lower() == "active":
+            roles[code][(r["job_title"] or "No title").strip()] += 1
+    return {code: dict(counter) for code, counter in roles.items()}
 
 
 # ------------------------------------------------------- the plan ----
@@ -10992,6 +11036,66 @@ def _calendar_stamp(value):
     return None
 
 
+def _clock_minutes(value):
+    """Minutes past midnight from '13:30', '13:30:00' or a full stamp."""
+    text = (value or "").strip()
+    stamp = _calendar_stamp(text)
+    if stamp:
+        return stamp.hour * 60 + stamp.minute
+    match = re.match(r"^(\d{1,2}):(\d{2})(?::\d{2})?$", text)
+    return int(match.group(1)) * 60 + int(match.group(2)) if match else None
+
+
+def _length_minutes(value, in_hours=False):
+    """A break's length: '30', '0.5' in an hours column, '00:30', '0:30:00'."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    match = re.match(r"^(\d{1,2}):(\d{2})(?::\d{2})?$", text)
+    if match:
+        return int(match.group(1)) * 60 + int(match.group(2))
+    try:
+        number = float(text.replace(",", "."))
+    except ValueError:
+        return None
+    return number * 60 if in_hours else number
+
+
+def _sspot_breaks(row):
+    """(unpaid minutes, paid minutes, found) from whatever break columns an
+    SSPOT export carries. The exports seen so far have none, and the ones
+    that do are not all laid out alike, so this reads by shape rather
+    than by one name: a length column ('Break Minutes', 'Unpaid Break
+    Duration', 'Break 1 Length (hrs)'), or a start and an end ('Break 1
+    Start' / 'Break 1 End'), several of either summed. A column calling
+    itself paid, and not unpaid, is a paid break: it stays in the hours."""
+    unpaid = paid = 0.0
+    found = False
+    for key, value in row.items():
+        if "break" not in key or not (value or "").strip() or key.endswith("end") and "start" not in key \
+                and key.replace("end", "start") in row:
+            continue
+        is_paid = "paid" in key and "unpaid" not in key
+        if "start" in key:
+            begin = _clock_minutes(value)
+            end = _clock_minutes(row.get(key.replace("start", "end")))
+            if begin is None or end is None:
+                continue
+            minutes = (end - begin) % (24 * 60)
+        else:
+            minutes = _length_minutes(value, in_hours=any(w in key for w in ("hour", "hrs", "(h)")))
+            if minutes is None:
+                continue
+        if not 0 <= minutes <= 180:
+            continue                                   # not a break: a bad cell, or a whole shift
+        found = True
+        if is_paid:
+            paid += minutes
+        else:
+            unpaid += minutes
+    return unpaid, paid, found
+
+
 def ingest_shift_calendar_csv(file_bytes, filename, uploaded_by=None):
     """The SSPOT shift calendar: one row per cohort per working day.
 
@@ -11003,7 +11107,7 @@ def ingest_shift_calendar_csv(file_bytes, filename, uploaded_by=None):
     text = file_bytes.decode("utf-8-sig")
     conn = get_db()
     now = _now()
-    loaded, skipped = 0, 0
+    loaded, skipped, with_breaks = 0, 0, 0
     first, last = None, None
     for raw in csv.DictReader(io.StringIO(text)):
         row = _ci_row(raw)
@@ -11017,17 +11121,25 @@ def ingest_shift_calendar_csv(file_bytes, filename, uploaded_by=None):
         code, _, side = cohort.rpartition("-")
         if not code:
             code, side = cohort, ""
-        hours = round((end - start).total_seconds() / 3600, 2) if start and end and end > start else None
+        gross = round((end - start).total_seconds() / 3600, 2) if start and end and end > start else None
+        unpaid, _paid, has_breaks = _sspot_breaks(row)
+        # Paid hours are the shift less its unpaid breaks. An export with no
+        # break columns leaves them in, and the page says so.
+        hours = round(gross - unpaid / 60, 2) if gross is not None and has_breaks and unpaid < gross * 60 else gross
+        with_breaks += 1 if has_breaks else 0
         conn.execute(
             "INSERT INTO shift_calendar (cohort, work_date, shift_code, side, shift, pattern, "
-            "main_process, start_at, end_at, hours, source, uploaded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "main_process, start_at, end_at, hours, source, uploaded_at, break_minutes, gross_hours) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT (cohort, work_date) DO UPDATE SET shift_code=excluded.shift_code, "
             "side=excluded.side, shift=excluded.shift, pattern=excluded.pattern, "
             "main_process=excluded.main_process, start_at=excluded.start_at, end_at=excluded.end_at, "
-            "hours=excluded.hours, source=excluded.source, uploaded_at=excluded.uploaded_at",
+            "hours=excluded.hours, source=excluded.source, uploaded_at=excluded.uploaded_at, "
+            "break_minutes=excluded.break_minutes, gross_hours=excluded.gross_hours",
             (cohort, day, code, side, _derive_shift(code), _clean(row.get("shift pattern")),
              _clean(row.get("main process")), start.isoformat(sep=" ") if start else None,
-             end.isoformat(sep=" ") if end else None, hours, filename, now))
+             end.isoformat(sep=" ") if end else None, hours, filename, now,
+             unpaid if has_breaks else None, gross))
         loaded += 1
         first = min(first or day, day)
         last = max(last or day, day)
@@ -11035,7 +11147,8 @@ def ingest_shift_calendar_csv(file_bytes, filename, uploaded_by=None):
                  (filename, "shift_calendar", now, loaded))
     conn.commit()
     conn.close()
-    return {"loaded": loaded, "skipped": skipped, "first_day": first, "last_day": last}
+    return {"loaded": loaded, "skipped": skipped, "first_day": first, "last_day": last,
+            "with_breaks": with_breaks}
 
 
 # ---- FCLM streams: which process paths and functions make up a process ----

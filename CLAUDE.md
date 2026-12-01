@@ -150,6 +150,15 @@ with a full export showed every code unconfigured (1 Dec).
 - Times set by hand on a code win over SSPOT for that code.
 - Calendar-only codes nobody is on are kept for shift lengths (`virtual`)
   but left off the page.
+- SSPOT schedules operations only. With a calendar loaded, a code it does
+  not list and nobody set by hand is another function's (RME, IT, HR,
+  management), shown with the roster's job titles and left out of the
+  coverage figure and its warnings, not a gap.
+- Break columns, where an export has them, are read by shape
+  (`_sspot_breaks`: a start and an end, or a length). `hours` is the span
+  less unpaid breaks, `gross_hours` the span. A column calling itself
+  paid stays in. The exports seen so far have none, and the page says
+  their hours still include breaks.
 
 ## Cross-training standards evaluation
 

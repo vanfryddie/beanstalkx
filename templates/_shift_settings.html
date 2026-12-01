@@ -113,8 +113,15 @@
         {% if shift_coverage.codes_from_sspot %}<br>{{ shift_coverage.codes_from_sspot }} code{{ 's' if shift_coverage.codes_from_sspot != 1 }}
         take{{ 's' if shift_coverage.codes_from_sspot == 1 }} their days and times from the SSPOT calendar
         ({{ shift_coverage.sspot_first }} to {{ shift_coverage.sspot_last }}; after that, each code's typical week),
-        {{ shift_coverage.codes_by_hand }} from settings made here. Times are as SSPOT gives them, unpaid breaks included.
+        {{ shift_coverage.codes_by_hand }} from settings made here.
+        {% if shift_coverage.sspot_breaks %}Hours are SSPOT's shift times less its unpaid breaks.{% else %}The SSPOT file
+        loaded has no break columns, so its hours still include unpaid breaks; export it with break times to have them taken off.{% endif %}
         Setting working times on a code below replaces SSPOT for that code.{% endif %}
+        {% if shift_coverage.other_codes %}<br>{{ shift_coverage.other_codes | length }} code{{ 's' if shift_coverage.other_codes | length != 1 }}
+        ({{ '{:,}'.format(shift_coverage.other_people) }} people) {{ 'are' if shift_coverage.other_codes | length != 1 else 'is' }} not in SSPOT,
+        which schedules operations only, so {{ 'they are' if shift_coverage.other_codes | length != 1 else 'it is' }} left out of this figure as other functions{% if shift_coverage.other_titles %}:
+        {% for title, n in shift_coverage.other_titles %}{{ title }} ({{ n }}){{ ', ' if not loop.last }}{% endfor %}{% endif %}.
+        If one is an operations code SSPOT is missing, set its times below.{% endif %}
       {% endif %}
     </span>
   </div>
@@ -197,8 +204,11 @@
         {% for code in all_codes if seen_shift_codes.get(code) or not (configured.get(code) or {}).get('virtual') %}
         {% set c = configured.get(code) %}
         {% set sspot = c and c.source == 'sspot' %}
-        <tr class="{{ 'sh-unmapped' if not (c and c.time_set) }}">
-          <th scope="row" class="mono">{{ code }}<input type="hidden" name="code" value="{{ code }}"></th>
+        <tr class="{{ 'sh-unmapped' if not (c and c.time_set) and code not in shift_coverage.other_codes }}">
+          <th scope="row" class="mono">{{ code }}<input type="hidden" name="code" value="{{ code }}">
+            {% if code in shift_coverage.other_codes %}{% set roles = shift_coverage.other_roles.get(code) or {} %}
+            <span class="sh-other" title="Not in SSPOT, which schedules operations only">Not in SSPOT{% if roles %} ·
+              {% for title, n in roles | dictsort(by='value', reverse=true) %}{% if loop.index <= 2 %}{{ title }}{{ ', ' if not loop.last and loop.index < 2 }}{% endif %}{% endfor %}{% endif %}</span>{% endif %}</th>
           <td class="num mono">{{ seen_shift_codes.get(code) or '—' }}</td>
           <td>{{ shifts.get(c.shift if c else none, (c.shift if c else none) or '—') }}</td>
           <td>

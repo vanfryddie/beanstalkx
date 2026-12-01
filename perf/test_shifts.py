@@ -345,18 +345,44 @@ span = db.shift_code_hours_between("D99TESTA", day(0, 0), day(3, 6), codes=codes
 check("hours over the calendar are the calendar's", span["days"] == 21 and not span["assumed"], str(span))
 real_seen = db.seen_shift_codes
 db.seen_shift_codes = lambda: {"D99TESTA": 12, "N00NOPE": 3}
+# SSPOT schedules operations only; RME, IT and HR run codes of their own.
+# N00NOPE is a maintenance code: the roster says so.
+conn = db.get_db()
+for i in range(3):
+    conn.execute("INSERT INTO employee_roster (employee_login, shift_pattern, job_title, status) VALUES (?,?,?,?) "
+                 "ON CONFLICT (employee_login) DO UPDATE SET shift_pattern = excluded.shift_pattern, "
+                 "job_title = excluded.job_title, status = excluded.status",
+                 (f"zqrme{i}", "N00NOPE", "Service Technician II", "Active"))
+conn.commit()
+conn.close()
 try:
     fresh()
     cover = db.shift_coverage()
     check("coverage counts it, and says where its times came from",
           cover["codes_configured"] == 1 and cover["codes_from_sspot"] == 1 and cover["people_covered"] == 12
           and cover["sspot_first"] == START.isoformat(), str(cover))
+    check("a code SSPOT does not schedule is another function's, not a gap",
+          cover["other_codes"] == ["N00NOPE"] and cover["other_people"] == 3 and not cover["codes_unconfigured"]
+          and cover["codes_seen"] == 1 and cover["pct"] == 100.0, str(cover))
+    check("and the roster says whose", cover["other_titles"] == [("Service Technician II", 3)], str(cover["other_titles"]))
     c = client()
     with c.session_transaction() as sess:
         sess["site"] = "ZQ84"
     html = c.get("/ld-management/settings?tab=shifts", follow_redirects=True).get_data(as_text=True)
     check("the page says the times come from SSPOT", "from the SSPOT calendar" in html and "— from SSPOT —" in html)
     check("and its preview shows the code", "From SSPOT" in html)
+    check("a file with no break columns says its hours still include breaks", "no break columns" in html)
+    check("the maintenance code is listed as not in SSPOT, with its role, and not flagged",
+          "Not in SSPOT" in html and "Service Technician II" in html and "Not mapped:" not in html)
+    db.save_shift_time_set(None, "RME nights", "night",
+                           [{"weekday": wd, "start_time": "21:00", "end_time": "06:30", "unpaid_break_minutes": 30}
+                            for wd in range(4)])
+    rme = [t for t in db.get_shift_time_sets() if t["name"] == "RME nights"][0]["id"]
+    db.save_shift_code("N00NOPE", time_set_id=rme)
+    fresh()
+    cover = db.shift_coverage()
+    check("set by hand, it is counted like any configured code",
+          not cover["other_codes"] and cover["codes_configured"] == 2 and cover["people_covered"] == 15, str(cover))
     set_id = db.save_shift_time_set(None, "Hand set", "early",
                                     [{"weekday": wd, "start_time": "06:00", "end_time": "16:30",
                                       "unpaid_break_minutes": 30} for wd in range(4)])
@@ -375,11 +401,69 @@ finally:
     conn = db.get_db()
     for table in ("shift_calendar", "shift_codes", "shift_time_days", "shift_time_sets"):
         conn.execute("DELETE FROM " + table)
+    conn.execute("DELETE FROM employee_roster WHERE employee_login LIKE ?", ("zqrme%",))
     conn.commit()
     conn.close()
     db.set_current_site("SCN2")
     fresh()
 
+print("\n13. SSPOT break times come off the paid hours")
+# The exports seen so far carry only start and end. SSPOT can add break
+# times; they are read by shape, since layouts differ: a start and an end
+# per break, or a length. A paid break stays in the hours.
+db.set_current_site("ZQ84")
+fresh()
+DAY0 = date(2026, 3, 2)
+layouts = {
+    "start and end": (["Break 1 Start", "Break 1 End", "Paid Break Minutes"],
+                      lambda d: [f"{d} 10:00:00", f"{d} 10:30:00", "15"]),
+    "a length": (["Unpaid Break Duration", "Paid Break Duration"], lambda d: ["00:30", "00:15"]),
+}
+for name, (columns, values) in layouts.items():
+    conn = db.get_db()
+    conn.execute("DELETE FROM shift_calendar")
+    conn.commit()
+    conn.close()
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["Calendar Day", "FC", "Cohort", "Shift Pattern", "Main Process", "Shift Start Date",
+                "Start Time", "End Time"] + columns)
+    for offset in range(14):
+        d = DAY0 + timedelta(days=offset)
+        if d.weekday() < 5:
+            w.writerow([f"{d} 00:00:00", "ZQ84", "D99BREAK-IB", "Day", "INBOUND", "2025-01-01 00:00:00",
+                        f"{d} 06:00:00", f"{d} 16:30:00"] + values(d))
+    loaded = db.ingest_shift_calendar_csv(out.getvalue().encode(), "sspot_breaks.csv")
+    fresh()
+    state = db.shift_code_day("D99BREAK", DAY0)
+    entry = next(c for c in db.get_shift_codes() if c["code"] == "D99BREAK")
+    check(f"breaks as {name}: a 10.5-hour shift with 30 unpaid minutes pays 10, the paid 15 stays in",
+          loaded["with_breaks"] == 10 and state["hours"] == 10.0, str((loaded, state)))
+    check(f"breaks as {name}: the times read back carry the break",
+          entry["time_set"]["days"][0]["unpaid_break_minutes"] == 30 and entry["sspot"]["breaks"],
+          str(entry["time_set"]["days"][0]))
+conn = db.get_db()
+gross = conn.execute("SELECT gross_hours, break_minutes FROM shift_calendar LIMIT 1").fetchone()
+conn.close()
+check("the gross span is kept beside the paid hours", gross["gross_hours"] == 10.5 and gross["break_minutes"] == 30,
+      str(dict(gross)))
+real_seen = db.seen_shift_codes
+db.seen_shift_codes = lambda: {"D99BREAK": 4}
+try:
+    fresh()
+    c = client()
+    with c.session_transaction() as sess:
+        sess["site"] = "ZQ84"
+    html = c.get("/ld-management/settings?tab=shifts", follow_redirects=True).get_data(as_text=True)
+    check("the page says the hours are less unpaid breaks", "less its unpaid breaks" in html)
+finally:
+    db.seen_shift_codes = real_seen
+    conn = db.get_db()
+    conn.execute("DELETE FROM shift_calendar")
+    conn.commit()
+    conn.close()
+    db.set_current_site("SCN2")
+    fresh()
 print("\n" + "=" * 62)
 print("ALL SHIFT CHECKS PASSED" if not fails else f"{len(fails)} FAILURE(S): {fails}")
 sys.exit(1 if fails else 0)
