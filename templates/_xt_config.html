@@ -89,6 +89,9 @@
           .then(function (d) {
             button.disabled = false;
             reply.textContent = '';
+            // The tables come back with the answer, computed with it, so the
+            // two never disagree about figures that moved in between.
+            if (d && d.html) { target.innerHTML = d.html; loaded = true; }
             var lines = (d && d.answer) || [];
             if (!lines.length) {
               reply.textContent = (d && d.note) || 'No answer the figures support.';
@@ -98,6 +101,38 @@
             p.className = 'xs-q-answer-text';
             p.textContent = lines.join(' ');
             reply.appendChild(p);
+            var people = d.people || [];
+            if (people.length) {
+              // The people it named, with LDIS's own figures for them.
+              var wrap = document.createElement('div');
+              wrap.className = 'dash-table-scroll';
+              var table = document.createElement('table');
+              table.className = 'xm-table xs-q-ev-table';
+              var head = ['Login', 'Name', 'Home department', 'Area', 'Hours', 'Units', 'Units an hour', '% of veterans'];
+              var tr = document.createElement('tr');
+              head.forEach(function (h, i) {
+                var th = document.createElement('th'); th.scope = 'col'; th.textContent = h;
+                if (i >= 4) { th.className = 'num'; }
+                tr.appendChild(th);
+              });
+              var thead = document.createElement('thead'); thead.appendChild(tr); table.appendChild(thead);
+              var tbody = document.createElement('tbody');
+              people.forEach(function (x) {
+                var row = document.createElement('tr');
+                var area = x.area ? x.area + (x.area_department ? ' → ' + x.area_department : '') : '—';
+                [x.login, x.name || '—', (x.department || '—') + (x.group === 'veteran' ? ' (veteran)' : ''), area,
+                 x.hours, x.units, x.rate == null ? '—' : x.rate, x.pct_of_vet == null ? '—' : x.pct_of_vet + '%']
+                  .forEach(function (v, i) {
+                    var td = document.createElement(i === 0 ? 'th' : 'td');
+                    if (i === 0) { td.scope = 'row'; }
+                    if (i >= 4) { td.className = 'num'; }
+                    td.textContent = v;
+                    row.appendChild(td);
+                  });
+                tbody.appendChild(row);
+              });
+              table.appendChild(tbody); wrap.appendChild(table); reply.appendChild(wrap);
+            }
             if (d.dropped) {
               var n = document.createElement('p');
               n.className = 'xi-dim';

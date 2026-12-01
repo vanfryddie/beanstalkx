@@ -6342,9 +6342,20 @@ def xt_standards_predict():
 # evidence alone, never from logins, and its sentences are vetted like
 # every other generated sentence.
 CLM_LLM_SYSTEM_QUESTION = """You answer a site manager's question about one gap a cross-training \
-replay found at an Amazon fulfilment centre. Use only the evidence given. Quote no number that is \
-not in it. If the evidence cannot answer the question, say plainly what data would. Reply as JSON: \
-{"answer": ["sentence", ...]} with at most five short sentences."""
+replay found at an Amazon fulfilment centre. Use only the evidence given. It holds every person who \
+worked the process in the window ("people": login, name, home department, management area, hours, \
+units, units an hour, % of the veterans' rate, and whether they are a veteran or a cross-trainee), \
+the totals by home department, and each department's cross-trainee rate across processes. Name \
+people when asked. Quote no number that is not in the evidence. If it cannot answer the question, \
+say plainly what data would. Reply as JSON: {"answer": ["sentence", ...], "people": ["login", ...]} \
+with at most eight short sentences; "people" lists the logins your answer is about, if any, and the \
+page shows their figures beside your answer."""
+
+
+# How many of a process's people the model is given when a manager asks
+# about it, by most hours: every one at a site this size, bounded so one
+# question cannot send a whole site.
+XT_ASK_PEOPLE = 400
 
 
 def _xt_question_context(qid):
@@ -6362,6 +6373,34 @@ def _xt_question_context(qid):
     return view, question, evidence
 
 
+def _xt_people_details(logins):
+    """{login: {name, area, area_department}} from the roster."""
+    logins = [x.lower() for x in logins if x]
+    if not logins:
+        return {}
+    names = db.get_area_departments()
+    out = {}
+    conn = db.get_db()
+    for i in range(0, len(logins), 500):
+        chunk = logins[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        for r in conn.execute(f"SELECT employee_login, full_name, management_area_id FROM employee_roster "
+                              f"WHERE lower(employee_login) IN ({marks})", chunk).fetchall():
+            area = str(r["management_area_id"] or "").strip()
+            out[r["employee_login"].lower()] = {"name": r["full_name"], "area": area or None,
+                                                "area_department": names.get(area)}
+    conn.close()
+    return out
+
+
+def _xt_evidence_html(view, question, evidence):
+    people = (evidence.get("breakdown") or {}).get("people") or []
+    shown = [p["login"] for p in people if p.get("group") != "veteran"][:25]
+    return render_template("_xt_question_evidence.html", q=question, ev=evidence, areas=_xt_people_details(shown),
+                           area_names=db.get_area_departments(), llm=bedrock_client.enabled(),
+                           weeks=view.get("weeks"))
+
+
 @application.route("/ld-management/cross-training/model/question")
 def xt_question_evidence():
     """The evidence behind one question, as a fragment the page drops in
@@ -6373,19 +6412,7 @@ def xt_question_evidence():
         return jsonify({"status": "denied"}), 403
     qid = request.args.get("qid") or ""
     view, question, evidence = _xt_question_context(qid)
-    people = (evidence.get("breakdown") or {}).get("people") or []
-    areas, area_names = {}, db.get_area_departments()
-    if people:
-        conn = db.get_db()
-        logins = [p["login"] for p in people[:25]]
-        marks = ",".join("?" * len(logins))
-        for r in conn.execute(f"SELECT employee_login, full_name, management_area_id FROM employee_roster "
-                              f"WHERE lower(employee_login) IN ({marks})", [x.lower() for x in logins]).fetchall():
-            areas[r["employee_login"].lower()] = {"name": r["full_name"], "area": r["management_area_id"]}
-        conn.close()
-    html = render_template("_xt_question_evidence.html", q=question, ev=evidence, areas=areas,
-                           area_names=area_names, llm=bedrock_client.enabled(), weeks=view.get("weeks"))
-    return jsonify({"status": "ok", "html": html})
+    return jsonify({"status": "ok", "html": _xt_evidence_html(view, question, evidence)})
 
 
 @application.route("/ld-management/cross-training/model/question-ask", methods=["POST"])
@@ -6407,18 +6434,41 @@ def xt_question_ask():
         view, question, evidence = _xt_question_context(request.form.get("qid") or "")
         if question is None:
             return jsonify({"status": "gone", "answer": [], "note": "That question is no longer open."})
-        shared = {k: v for k, v in evidence.items()}
+        # The answer and the tables beside it come from one computation,
+        # sent back together: an answer once quoted figures from data that
+        # had moved since the tables were loaded, and read as a contradiction.
+        html = _xt_evidence_html(view, question, evidence)
+        shared = dict(evidence)
+        people = []
         if shared.get("breakdown"):
-            # People are counted, never named, outside this server.
-            shared["breakdown"] = dict(shared["breakdown"], people=len(shared["breakdown"]["people"]))
+            # The site's own model, in the site's own AWS account, may see
+            # its people: a manager asking "who are the five from Ship
+            # Dock?" is owed names. Capped at the 400 with most hours.
+            rows = shared["breakdown"]["people"][:XT_ASK_PEOPLE]
+            details = _xt_people_details([r["login"] for r in rows])
+            people = [dict(r, **details.get(r["login"].lower(), {})) for r in rows]
+            shared["breakdown"] = dict(shared["breakdown"], people=people,
+                                       people_total=len(evidence["breakdown"]["people"]))
         payload = {"question_from_the_model": question["text"], "why_it_was_asked": question["why"],
                    "manager_asks": asked, "evidence": shared, "window_weeks": view.get("weeks")}
-        answer, status = bedrock_client.ask_json(CLM_LLM_SYSTEM_QUESTION, payload, max_tokens=900)
+        answer, status = bedrock_client.ask_json(CLM_LLM_SYSTEM_QUESTION, payload, max_tokens=1500)
         if status not in ("ok", "cached") or not isinstance(answer, dict):
-            return jsonify({"status": status, "answer": [], "note": CLM_LLM_UNAVAILABLE.get(status, "unavailable")})
+            return jsonify({"status": status, "answer": [], "html": html,
+                            "note": CLM_LLM_UNAVAILABLE.get(status, "unavailable")})
         sentences = [x for x in (answer.get("answer") or []) if isinstance(x, str)]
-        kept, dropped = _clm_vet_reasons(sentences, _clm_numbers(payload), 5)
-        return jsonify({"status": "ok", "answer": kept, "dropped": dropped})
+        kept, dropped = _clm_vet_reasons(sentences, _clm_numbers(payload), 8)
+        # The people it names are shown with the app's figures, never the
+        # model's; a login that is not in the evidence is ignored.
+        by_login = {p["login"].lower(): p for p in people}
+        named = []
+        for login in answer.get("people") or []:
+            row = by_login.get(str(login).strip().lower())
+            if row and row not in named:
+                named.append(row)
+        return jsonify({"status": "ok", "answer": kept, "dropped": dropped, "html": html,
+                        "people": [{k: p.get(k) for k in ("login", "name", "department", "group", "area",
+                                                          "area_department", "hours", "units", "rate", "pct_of_vet")}
+                                   for p in named[:50]]})
     except Exception:
         application.logger.exception("Question ask failed")
         return jsonify({"status": "error", "answer": [], "note": CLM_LLM_UNAVAILABLE["error"]})

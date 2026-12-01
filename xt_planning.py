@@ -544,9 +544,8 @@ def rate_breakdown(prep, process):
             g["units"] += u
             g["hours"] += h
             g["people"].add(login)
-            if group != "vet":
-                people[(login, home)]["units"] += u
-                people[(login, home)]["hours"] += h
+            people[(login, home)]["units"] += u
+            people[(login, home)]["hours"] += h
     vet = groups.get("vet")
     vet_rate = round(vet["units"] / vet["hours"], 1) if vet and vet["hours"] else None
 
@@ -563,10 +562,17 @@ def rate_breakdown(prep, process):
         "by_dept": sorted((row(d, g) for d, g in groups.items() if d not in ("vet", "")),
                           key=lambda r: -r["hours"]),
         "no_home": row("", groups[""]) if "" in groups else None,
+        # Everyone who worked it, veterans included: a manager asking "who
+        # are the five from Ship Dock?" is asking about people, and the
+        # replay has each one's hours and units.
         "people": sorted(({"login": login, "department": prep.departments.get(home, home) if home else None,
-                           "hours": round(v["hours"], 1),
-                           "rate": round(v["units"] / v["hours"], 1) if v["hours"] else None}
+                           "group": "veteran" if home and home == owner else ("cross-trainee" if home else "no home"),
+                           "hours": round(v["hours"], 1), "units": round(v["units"]),
+                           "rate": round(v["units"] / v["hours"], 1) if v["hours"] else None,
+                           "pct_of_vet": round(100 * v["units"] / v["hours"] / vet_rate)
+                           if v["hours"] and vet_rate else None}
                           for (login, home), v in people.items()), key=lambda r: -r["hours"]),
+        "window": [prep.window_start, prep.window_end],
     }
 
 

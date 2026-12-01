@@ -251,8 +251,14 @@ feeds it an invented site for the **Sample data** toggle.
   (`Prepared.owner_how`), cross-trainees by home department, and the
   people with their Management Area; `department_xt_index` each
   department's cross-trainees against veterans everywhere they work. A
-  typed question goes to the model with that evidence, people counted,
-  never named; its sentences are vetted.
+  typed question goes to the site's own model (Bedrock, in its own AWS
+  account) with that evidence and every person who worked the process
+  (login, name, area, hours, units, rate; the 400 with most hours), so
+  "who are the five from Ship Dock?" can be answered. Its sentences are
+  vetted; the people it names are shown with LDIS's figures, never its
+  own, and a login not in the evidence is ignored. The tables come back
+  with each answer: an answer once quoted data that had moved since the
+  tables were loaded. Sample data never reaches this: it asks nothing.
 - **Questions** (`_xt_questions`, Configuration sub-tab) cover:
   - a missing owner, a policy matching nothing, contended spare, a large
     cross-trainee rate gap, a thin standard, other seasons.

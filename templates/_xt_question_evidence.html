@@ -31,8 +31,9 @@
       </tbody>
     </table>
   </div>
-  {% if b.people %}
-  <details class="xs-q-ev-people"><summary>The cross-trainees ({{ b.people | length }}){% if b.people | length > 25 %}, the 25 with most hours{% endif %}</summary>
+  {% set others = b.people | rejectattr('group', 'equalto', 'veteran') | list %}
+  {% if others %}
+  <details class="xs-q-ev-people"><summary>The cross-trainees ({{ others | length }}){% if others | length > 25 %}, the 25 with most hours{% endif %}</summary>
     <p class="xi-dim">A person's home department comes from their Management Area on the roster. If someone here is really
       {{ b.owner or 'the home team' }}'s, their area is mapped to the wrong department (FCLM sync settings, area map).</p>
     <div class="dash-table-scroll">
@@ -40,7 +41,7 @@
         <thead><tr><th scope="col">Login</th><th scope="col">Home department</th><th scope="col">Area</th>
           <th scope="col" class="num">Hours</th><th scope="col" class="num">Units an hour</th></tr></thead>
         <tbody>
-          {% for p in b.people[:25] %}{% set a = areas.get(p.login | lower) or {} %}
+          {% for p in others[:25] %}{% set a = areas.get(p.login | lower) or {} %}
           <tr><th scope="row">{{ p.login }}{% if a.name %} <span class="xi-dim">{{ a.name }}</span>{% endif %}</th>
             <td>{{ p.department or '—' }}</td>
             <td>{% if a.area %}{{ a.area }}{% if area_names.get(a.area | string) %} → {{ area_names.get(a.area | string) }}{% endif %}{% else %}—{% endif %}</td>

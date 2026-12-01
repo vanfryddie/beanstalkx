@@ -1219,8 +1219,11 @@ check("the evidence behind a rate question: the owner, how it was decided, veter
       bd["owner"] == "PackDept" and bd["owner_how"] == "volume" and bd["vet"]["people"] == 4 and bd["vet"]["rate"] == 100
       and bd["by_dept"] == [{"department": "Pick", "people": 2, "hours": bd["by_dept"][0]["hours"], "rate": 50.0,
                              "pct_of_vet": 50}], bd)
-check("and the people themselves, each with their home department", len(bd["people"]) == 2
-      and all(p["department"] == "Pick" for p in bd["people"]), bd["people"])
+check("and the people themselves, everyone who worked it, each with home department, units, rate and side",
+      len(bd["people"]) == 6
+      and [p["login"] for p in bd["people"] if p["group"] == "cross-trainee"] == ["pick0", "pick1"]
+      and all(p["department"] == "PackDept" for p in bd["people"] if p["group"] == "veteran")
+      and next(p for p in bd["people"] if p["login"] == "pick0")["units"] == 5000, bd["people"])
 check("someone with no home department is shown apart, not counted as a cross-trainee",
       (X.rate_breakdown(world(stranger=True), "Pack")["no_home"] or {}).get("people") == 1
       and all(r["department"] for r in X.rate_breakdown(world(stranger=True), "Pack")["by_dept"]))
@@ -1248,8 +1251,8 @@ try:
         payload = json.loads(body["messages"][0]["content"])
         asked.append(payload)
         return {"content": [{"type": "text", "text": json.dumps({"answer": [
-            "They are all from Pick, at 50% of the veterans' rate.", "There are 7777 of them."]})}],
-                "stop_reason": "end_turn"}
+            "They are all from Pick, at 50% of the veterans' rate.", "There are 7777 of them."],
+            "people": ["pick0", "ghost99"]})}], "stop_reason": "end_turn"}
     os.environ["LDIS_BEDROCK_MODEL_ID"] = "stub-model"
     bedrock_client.set_transport(ask_stub)
     on = ac.post("/ld-management/cross-training/model/question-ask",
@@ -1257,9 +1260,15 @@ try:
     check("with it on, the answer keeps the sentences the evidence supports and drops an invented figure",
           on["status"] == "ok" and on["answer"] == ["They are all from Pick, at 50% of the veterans' rate."]
           and on["dropped"] == 1, on)
-    check("and the model is told the question, the evidence and the manager's words, never a login",
+    sent_people = asked[-1]["evidence"]["breakdown"]["people"] if asked else []
+    check("the model is told the question, the evidence and the manager's words, and every person who worked it",
           asked and asked[-1]["manager_asks"] == "Which departments are they from?"
-          and asked[-1]["evidence"]["breakdown"]["people"] == 2 and "pick0" not in json.dumps(asked[-1]), asked[-1:])
+          and {p["login"] for p in sent_people} == {"vet0", "vet1", "vet2", "vet3", "pick0", "pick1"}
+          and all({"hours", "units", "rate", "group"} <= set(p) for p in sent_people), sent_people[:2])
+    check("the people it names come back with the app's own figures; a login it made up is ignored",
+          [p["login"] for p in on["people"]] == ["pick0"] and on["people"][0]["rate"] == 50.0
+          and on["people"][0]["group"] == "cross-trainee" and on["people"][0]["hours"] == 100.0, on.get("people"))
+    check("and the tables come back with the answer, computed with it", "The replay treats" in (on.get("html") or ""))
 finally:
     application.build_standards_view = real_view
     bedrock_client.set_transport(None)
