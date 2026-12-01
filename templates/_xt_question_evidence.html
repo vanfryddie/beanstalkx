@@ -1,0 +1,73 @@
+{#- The evidence behind one Configuration question, dropped in under it
+    when a manager opens "Ask about this". Everything here is computed by
+    the replay from the site's own data; the AI box below it answers from
+    the same figures. -#}
+{% set b = ev.breakdown %}
+<div class="xs-q-ev">
+{% if b %}
+  <p class="xs-q-ev-owner">
+    {% if b.owner %}The replay treats <strong>{{ b.owner }}</strong> as {{ b.process }}'s own department —
+      {% if b.owner_how == 'answer' %}a manager said so in an answer here.
+      {% elif b.owner_how == 'volume' %}the department FCLM's volume for it is booked to.
+      {% elif b.owner_how == 'trained' %}where most of the people trained in it sit, since nothing in the volume says.
+      {% else %}for want of anything better.{% endif %}
+      Its people are the veterans; everyone else who worked it is a cross-trainee.
+    {% else %}Nothing says which department owns {{ b.process }}, so everyone who worked it counts as a cross-trainee.{% endif %}
+    Over the last {{ weeks }} weeks:</p>
+  <div class="dash-table-scroll">
+    <table class="xm-table xs-q-ev-table">
+      <thead><tr><th scope="col">Home department</th><th scope="col" class="num">People</th><th scope="col" class="num">Hours</th>
+        <th scope="col" class="num">Units an hour</th><th scope="col" class="num">% of veterans</th></tr></thead>
+      <tbody>
+        {% if b.vet %}<tr><th scope="row">{{ b.owner }} <span class="xi-dim">(veterans)</span></th><td class="num">{{ b.vet.people }}</td>
+          <td class="num">{{ '{:,.0f}'.format(b.vet.hours) }}</td><td class="num">{{ b.vet.rate if b.vet.rate is not none else '—' }}</td><td class="num">100%</td></tr>{% endif %}
+        {% for r in b.by_dept %}<tr><th scope="row">{{ r.department }}</th><td class="num">{{ r.people }}</td>
+          <td class="num">{{ '{:,.0f}'.format(r.hours) }}</td><td class="num">{{ r.rate if r.rate is not none else '—' }}</td>
+          <td class="num">{{ (r.pct_of_vet ~ '%') if r.pct_of_vet is not none else '—' }}</td></tr>{% endfor %}
+        {% if b.no_home %}<tr><th scope="row"><span class="xi-dim">No home department on record</span></th><td class="num">{{ b.no_home.people }}</td>
+          <td class="num">{{ '{:,.0f}'.format(b.no_home.hours) }}</td><td class="num">{{ b.no_home.rate if b.no_home.rate is not none else '—' }}</td>
+          <td class="num">left out</td></tr>{% endif %}
+        {% if not (b.vet or b.by_dept or b.no_home) %}<tr><td colspan="5" class="xi-dim">Nobody booked hours to it in the window.</td></tr>{% endif %}
+      </tbody>
+    </table>
+  </div>
+  {% if b.people %}
+  <details class="xs-q-ev-people"><summary>The cross-trainees ({{ b.people | length }}){% if b.people | length > 25 %}, the 25 with most hours{% endif %}</summary>
+    <p class="xi-dim">A person's home department comes from their Management Area on the roster. If someone here is really
+      {{ b.owner or 'the home team' }}'s, their area is mapped to the wrong department (FCLM sync settings, area map).</p>
+    <div class="dash-table-scroll">
+      <table class="xm-table xs-q-ev-table">
+        <thead><tr><th scope="col">Login</th><th scope="col">Home department</th><th scope="col">Area</th>
+          <th scope="col" class="num">Hours</th><th scope="col" class="num">Units an hour</th></tr></thead>
+        <tbody>
+          {% for p in b.people[:25] %}{% set a = areas.get(p.login | lower) or {} %}
+          <tr><th scope="row">{{ p.login }}{% if a.name %} <span class="xi-dim">{{ a.name }}</span>{% endif %}</th>
+            <td>{{ p.department or '—' }}</td>
+            <td>{% if a.area %}{{ a.area }}{% if area_names.get(a.area | string) %} → {{ area_names.get(a.area | string) }}{% endif %}{% else %}—{% endif %}</td>
+            <td class="num">{{ '{:,.0f}'.format(p.hours) }}</td><td class="num">{{ p.rate if p.rate is not none else '—' }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+{% endif %}
+{% if ev.departments %}
+  <p class="xs-q-ev-owner">Each department's people as cross-trainees on every process outside their own, against that
+    process's veterans (units made over what veterans make in the same hours; departments with 10 hours or more):</p>
+  <div class="dash-table-scroll">
+    <table class="xm-table xs-q-ev-table">
+      <thead><tr><th scope="col">Department</th><th scope="col" class="num">People</th><th scope="col" class="num">Processes</th>
+        <th scope="col" class="num">Hours</th><th scope="col" class="num">% of veterans</th></tr></thead>
+      <tbody>
+        {% for r in ev.departments %}<tr><th scope="row">{{ r.department }}</th><td class="num">{{ r.people }}</td><td class="num">{{ r.processes }}</td>
+          <td class="num">{{ '{:,.0f}'.format(r.hours) }}</td><td class="num">{{ (r.pct_of_vet ~ '%') if r.pct_of_vet is not none else '—' }}</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endif %}
+{% if not b and not ev.departments %}
+  <p class="xi-dim">This question rests on settings rather than on who worked where, so there is no table behind it.</p>
+{% endif %}
+{% if not llm %}<p class="xi-dim">The AI is off here, so questions typed below are not answered; the tables are what the data says.</p>{% endif %}
+</div>

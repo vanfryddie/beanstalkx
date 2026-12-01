@@ -26,6 +26,7 @@ import re
 from collections import Counter, defaultdict
 import threading
 import functools
+import logging
 from datetime import datetime, date, timedelta
 from urllib.parse import quote
 
@@ -11221,8 +11222,9 @@ def label_fclm_jobs(rows, vocabulary=None):
     name; the older names are renamed to the SQL's instead (see
     adopt_sql_process_names). A row that names its process explicitly — a
     CSV with a process column, or an edit in the table — keeps it."""
+    groups = job_groups()
     for r in rows:
-        r["process"] = r.get("process") or r["job"]
+        r["process"] = r.get("process") or groups.get(r["job"]) or r["job"]
     return rows
 
 
@@ -11520,7 +11522,8 @@ def sql_rename_status():
     jobs it could be, and what was renamed already."""
     streams = get_fclm_streams_raw()
     jobs = {r["job"] for r in streams}
-    lower = {j.lower() for j in jobs}
+    groups = get_process_groups()
+    lower = {j.lower() for j in jobs} | {g.lower() for g in groups}
     pending = []
     for name, where in sorted(process_names_in_use().items(), key=lambda x: x[0].lower()):
         # Scenario lines keep the evaluation's lower-case key: the same name.
@@ -11532,7 +11535,9 @@ def sql_rename_status():
         log = json.loads(get_app_setting("fclm_rename_log") or "[]")
     except ValueError:
         log = []
-    return {"pending": pending, "jobs": sorted(jobs), "log": log[-60:]}
+    return {"pending": pending, "jobs": sorted(jobs), "log": log[-60:], "groups": groups,
+            "group_suggestions": group_suggestions(), "names": sorted(set(jobs) | set(groups), key=str.lower),
+            "reapply": reapply_state()}
 
 
 def fclm_stream_map():
@@ -11586,6 +11591,178 @@ def reapply_fclm_streams(updated_by=None):
         _derive_fclm_week(w, ctx)
     hours = rebuild_hours_from_fclm(taken_by=updated_by, force=True) if (days or weeks) else {"status": "nothing"}
     return {"days": len(days), "weeks": len(weeks), "hours": hours.get("status")}
+
+
+# ---- Processes made of several jobs ----------------------------------------
+#
+# LDIS names are the SQL's jobs (1 Dec), but some LDIS processes are
+# several jobs: Pack Singles is SM MIX, SP - SM1 and SP - SM2 under one
+# FCLM path. Renamed to one of them, the others' hours fell out of it. A
+# group is a name of the manager's choosing for a set of jobs: every
+# stream of those jobs counts as the group, and the group's name is as
+# valid a process name as a job's.
+
+def get_process_groups():
+    """{group name: [jobs]}."""
+    try:
+        value = json.loads(get_app_setting("fclm_process_groups") or "{}")
+        return {str(k).strip(): [str(j).strip() for j in v if str(j).strip()]
+                for k, v in value.items() if str(k).strip() and isinstance(v, list)}
+    except (ValueError, AttributeError):
+        return {}
+
+
+def job_groups_of(groups):
+    return {job: name for name, jobs in groups.items() for job in jobs}
+
+
+def job_groups():
+    """{job: group name} for every grouped job."""
+    return job_groups_of(get_process_groups())
+
+
+def process_names_allowed():
+    """The names a process may carry: the SQL's jobs and the groups."""
+    return sql_job_names() | set(get_process_groups())
+
+
+def group_suggestions():
+    """FCLM paths that carry several jobs and are no group yet, named as
+    the path is: the likeliest groups (Pack Singles: SM MIX, SP - SM1,
+    SP - SM2). Offered, never applied unasked."""
+    grouped = set(job_groups())
+    by_path = defaultdict(set)
+    names = {}
+    for r in get_fclm_streams_raw():
+        if r.get("job") and r.get("process_name"):
+            by_path[r["process_id"]].add(r["job"])
+            names[r["process_id"]] = r["process_name"]
+    # Paths named as LDIS once named a process come first: a name renamed
+    # to one of the path's jobs (Pack Singles → SM MIX), or one still in
+    # use. Every path that carries several jobs is a possible group, and
+    # all fifteen at once buried the one that mattered.
+    try:
+        renamed = {e["from"].lower() for e in json.loads(get_app_setting("fclm_rename_log") or "[]")}
+    except (ValueError, TypeError, KeyError):
+        renamed = set()
+    used = renamed | {n.lower() for n in process_names_in_use()}
+    out = []
+    for pid, jobs in by_path.items():
+        free = sorted(j for j in jobs if j not in grouped)
+        if len(free) >= 2 and names[pid] not in get_process_groups():
+            out.append({"name": names[pid], "jobs": free, "used": names[pid].lower() in used})
+    return sorted(out, key=lambda g: (not g["used"], g["name"].lower()))
+
+
+def save_process_groups(groups, renamed_from=None, updated_by=None):
+    """Store the groups and point every stream of their jobs at them.
+    Stored names follow at once (a member job, or a group's old name,
+    becomes the group's name everywhere LDIS stores one); the history is
+    attributed again afterwards, in the background. Returns the renames."""
+    before = get_process_groups()
+    set_app_setting("fclm_process_groups", json.dumps(groups), updated_by)
+    conn = get_db()
+    now_grouped = job_groups_of(groups)
+    for jobs in before.values():
+        for job in jobs:
+            if job not in now_grouped:
+                # Out of its group: the job counts as itself again.
+                conn.execute("UPDATE fclm_streams SET process = ? WHERE job = ?", (job, job))
+    for name, jobs in groups.items():
+        marks = ",".join("?" * len(jobs))
+        conn.execute(f"UPDATE fclm_streams SET process = ? WHERE job IN ({marks})", [name] + list(jobs))
+    conn.commit()
+    conn.close()
+    renames = {}
+    for name, jobs in groups.items():
+        for job in jobs:
+            if job != name:
+                renames[job] = name
+    for old, new in (renamed_from or {}).items():
+        if old != new and old not in renames:
+            renames[old] = new
+    if renames:
+        rename_processes(renames, updated_by)
+    return renames
+
+
+def reapply_state():
+    """Where the background re-attribution stands: running, done, failed,
+    or interrupted (running for longer than any run takes: the worker it
+    ran in was stopped)."""
+    try:
+        state = json.loads(get_app_setting("fclm_reapply_state") or "{}")
+    except ValueError:
+        return {}
+    if state.get("state") == "running":
+        try:
+            started = datetime.fromisoformat(state["started"][:19])
+            if (datetime.utcnow() - started).total_seconds() > 1800:     # _now() is UTC
+                state["state"] = "interrupted"
+        except (KeyError, ValueError):
+            pass
+    return state
+
+
+_REAPPLY_LOCK = threading.Lock()
+_REAPPLY_JOBS = {}
+
+
+def reapply_fclm_streams_async(updated_by=None, on_done=None, wait=False):
+    """reapply_fclm_streams on a thread of its own, so the request that
+    changed the map answers at once. A season of history took about
+    twenty seconds on a fast local Postgres, and with trained status after
+    it, too close to the load balancer's minute on RDS.
+
+    The thread sets its own site first: the site is per-thread, and a
+    thread that did not would read and write the default site. It runs
+    outside any request scope, so every get_db() checks a connection out
+    of the pool — which sets search_path for this thread's site on each
+    checkout — and close() returns it; nothing is borrowed from the
+    request that started it. Each day is its own delete and insert, so a
+    run stopped part way leaves whole days, some on the old map; the
+    state says so and the page offers to run it again."""
+    site = get_current_site()
+    set_app_setting("fclm_reapply_state", json.dumps({"state": "running", "started": _now(), "by": updated_by}),
+                    updated_by)
+    # A second save while a run is going must not start a second run: the
+    # first, holding the old map, could finish last and write it back.
+    # It asks the running one to go round once more instead. This holds
+    # within one server process; a save that lands on another worker
+    # while a run is going can still overlap it.
+    def run():
+        set_current_site(site)
+        while True:
+            try:
+                result = reapply_fclm_streams(updated_by)
+                state = {"state": "done", "finished": _now(), "by": updated_by, **result}
+            except Exception as exc:          # a failed run is reported, never silent
+                logging.getLogger(__name__).exception("Re-attributing FCLM history failed")
+                state = {"state": "failed", "finished": _now(), "by": updated_by, "error": str(exc)[:200]}
+            with _REAPPLY_LOCK:
+                if job["again"]:
+                    job["again"] = False
+                    continue
+                set_app_setting("fclm_reapply_state", json.dumps(state), updated_by)
+                job["thread"] = None
+                break
+        if on_done:
+            on_done()
+
+    with _REAPPLY_LOCK:
+        job = _REAPPLY_JOBS.setdefault(site, {"thread": None, "again": False})
+        running = job["thread"] is not None and job["thread"].is_alive()
+        if running:
+            job["again"] = True
+            thread = job["thread"]
+        else:
+            thread = threading.Thread(target=run, name=f"fclm-reapply-{site}", daemon=True)
+            job["thread"] = thread
+    if not running:
+        thread.start()
+    if wait:
+        thread.join()
+    return thread
 
 
 def get_function_process_map():

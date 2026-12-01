@@ -5240,6 +5240,17 @@ a.xs-rec:not(.is-changed) { font-weight: 600; }
 .xs-q-why { margin: 2px 0 6px; font-size: 12.5px; color: var(--text-lo); }
 .xs-q-answer { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .xs-q-answer select, .xs-q-note input { max-width: 100%; }
+/* Asking back: the evidence behind a question, and a question of your own. */
+.xs-q-ask { margin-top: 8px; }
+.xs-q-ask > summary { cursor: pointer; font-size: 12.5px; color: var(--viz-series-1); width: max-content; max-width: 100%; }
+.xs-q-evidence, .xs-q-askrow, .xs-q-reply { margin-top: 8px; }
+.xs-q-askrow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.xs-q-askrow .xs-q-note { flex: 1 1 16rem; }
+.xs-q-askrow .xs-q-askbox { width: 100%; }
+.xs-q-ev-owner { font-size: 12.5px; margin: 6px 0; max-width: 90ch; }
+.xs-q-ev-table { font-size: 12.5px; }
+.xs-q-ev-people > summary { cursor: pointer; font-size: 12.5px; margin: 6px 0; }
+.xs-q-answer-text { margin: 0; font-size: 13px; max-width: 90ch; }
 .xs-q-note { flex: 1 1 220px; }
 .xs-q-note input { width: 100%; }
 .xs-q-done { margin-top: 10px; font-size: 12.5px; }
@@ -5326,3 +5337,11 @@ a.xs-rec:not(.is-changed) { font-weight: 600; }
 
 .fsync-rename { margin-top: 12px; }
 .fsync-rename-table select { max-width: 100%; }
+/* Processes made of several jobs: a name and a short multi-pick of jobs. */
+.fsync-jobs { max-height: 9.5rem; overflow-y: auto; max-width: 24rem; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; }
+.fsync-jobs label { display: flex; gap: 6px; align-items: flex-start; font-size: 12.5px; padding: 2px 0; white-space: normal; }
+.fsync-group-table input[type="text"] { width: 100%; min-width: 7.5rem; }
+.fsync-group-table th[scope="row"] { min-width: 8rem; }
+.fsync-group-table td, .fsync-group-table th { white-space: normal; }
+.fsync-group-table td .xi-dim { display: block; font-size: 11px; margin-top: 4px; max-width: 26rem; white-space: normal; }
+.fsync-note-live { color: var(--text-lo); font-size: 12px; }

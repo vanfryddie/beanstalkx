@@ -750,6 +750,26 @@ check("and the evidence says it is policy", any("By policy only PackDept" in x f
 c = ctx_cell(world(vets=4), 2, {"policies": {"dept:packdept": []}})
 check("a department rule covers its processes; short of people it is a hire, not training",
       c["verdict"] == "home_only" and c.get("hire") == 2 and c["training_hours"] == 0, (c["verdict"], c.get("hire")))
+# A standard can name the process's own department: "how many of
+# PackDept's people are trained in Pack". Dropped as a source, a standard
+# whose only allowed source was the home team showed nobody trained and
+# was told to remove itself (1 Dec: Chutings into AFE - Induct).
+c = ctx_cell(world(vets=7, xt_on_pack=0), 9, {"policies": {"process:pack": []}}, sources=("PackDept",))
+check("a standard on the home team counts the home team's trained people",
+      c["trained_now"] == 7 and c["trained_by_source"] == {"PackDept": 7} and c.get("home_standard")
+      and not c["home_only"], (c["trained_now"], c.get("trained_by_source"), c.get("home_standard")))
+check("and is kept, never removed, with the people still to train costed",
+      c["verdict"] == "keep" and c["new_trainees"] == 2 and c["training_hours"] == 80
+      and any("PackDept staffs Pack with its own people: 7 of them" in x for x in c["evidence"]),
+      (c["verdict"], c.get("new_trainees"), c["evidence"]))
+c = ctx_cell(world(vets=4), 4, {"policies": {"process:pack": []}}, sources=("PackDept",))
+check("short of people even so, it is a hire in the home team",
+      c["verdict"] == "hire" and c.get("hire") == 2 and c["new_trainees"] == 0
+      and not any("source departments trained" in x for x in c["evidence"]), (c["verdict"], c.get("hire")))
+c = ctx_cell(world(), 2, {}, sources=("Pick", "PackDept"))
+check("named beside another source, the home team's trained people count too, and only the other one lends",
+      c["trained_by_source"] == {"PackDept": 5, "Pick": 2} and c["sources"] == ["Pick"] and not c.get("home_standard"),
+      (c.get("trained_by_source"), c["sources"]))
 c = ctx_cell(world(ship_n=10, ship_need=5), 2, {"policies": {"process:pack": ["ship"]}})
 check("a source the policy forbids counts for nobody, and the switch is to one it allows",
       c["disallowed"] == ["Pick"] and c["verdict"] == "switch" and c["alternative"]["department"] == "Ship"
@@ -1192,6 +1212,66 @@ check("an answered question is not asked again",
       not any(q["kind"] == "rate" for q in application._xt_questions(
           slow, res, st, {"policy_rules": [], "policy_processes": []}, {"rate:pack": {"value": "learning"}})))
 
+# Asking back. "Which cross-trainees, from where?" — on a process only its
+# own department staffs, the answer showed who the replay was counting.
+bd = X.rate_breakdown(slow, "Pack")
+check("the evidence behind a rate question: the owner, how it was decided, veterans, cross-trainees by department",
+      bd["owner"] == "PackDept" and bd["owner_how"] == "volume" and bd["vet"]["people"] == 4 and bd["vet"]["rate"] == 100
+      and bd["by_dept"] == [{"department": "Pick", "people": 2, "hours": bd["by_dept"][0]["hours"], "rate": 50.0,
+                             "pct_of_vet": 50}], bd)
+check("and the people themselves, each with their home department", len(bd["people"]) == 2
+      and all(p["department"] == "Pick" for p in bd["people"]), bd["people"])
+check("someone with no home department is shown apart, not counted as a cross-trainee",
+      (X.rate_breakdown(world(stranger=True), "Pack")["no_home"] or {}).get("people") == 1
+      and all(r["department"] for r in X.rate_breakdown(world(stranger=True), "Pack")["by_dept"]))
+idx = X.department_xt_index(slow)
+check("each department's cross-trainees against veterans, across the processes they work",
+      idx == [{"department": "Pick", "hours": idx[0]["hours"], "people": 2, "processes": 1, "pct_of_vet": 50}], idx)
+fake = {"_prep": slow, "questions": qs, "weeks": 14, "settings": st}
+real_view = application.build_standards_view
+application.build_standards_view = lambda scenario="general": fake
+try:
+    ac = client(SITE2)
+    rq = next(q for q in qs if q["kind"] == "rate")
+    ev = ac.get("/ld-management/cross-training/model/question?qid=" + rq["id"]).get_json()
+    check("asked back, the page gets the evidence as a fragment, with no reload",
+          ev["status"] == "ok" and "The replay treats <strong>PackDept</strong>" in ev["html"]
+          and "pick0" in ev["html"] and "% of veterans" in ev["html"] and "The AI is off here" in ev["html"],
+          ev.get("status"))
+    off = ac.post("/ld-management/cross-training/model/question-ask",
+                  data={"qid": rq["id"], "ask": "Which departments are they from?"}).get_json()
+    check("with the AI off, a typed question says so rather than inventing an answer",
+          off["status"] == "off" and not off["answer"])
+    asked = []
+
+    def ask_stub(body):
+        payload = json.loads(body["messages"][0]["content"])
+        asked.append(payload)
+        return {"content": [{"type": "text", "text": json.dumps({"answer": [
+            "They are all from Pick, at 50% of the veterans' rate.", "There are 7777 of them."]})}],
+                "stop_reason": "end_turn"}
+    os.environ["LDIS_BEDROCK_MODEL_ID"] = "stub-model"
+    bedrock_client.set_transport(ask_stub)
+    on = ac.post("/ld-management/cross-training/model/question-ask",
+                 data={"qid": rq["id"], "ask": "Which departments are they from?"}).get_json()
+    check("with it on, the answer keeps the sentences the evidence supports and drops an invented figure",
+          on["status"] == "ok" and on["answer"] == ["They are all from Pick, at 50% of the veterans' rate."]
+          and on["dropped"] == 1, on)
+    check("and the model is told the question, the evidence and the manager's words, never a login",
+          asked and asked[-1]["manager_asks"] == "Which departments are they from?"
+          and asked[-1]["evidence"]["breakdown"]["people"] == 2 and "pick0" not in json.dumps(asked[-1]), asked[-1:])
+finally:
+    application.build_standards_view = real_view
+    bedrock_client.set_transport(None)
+    os.environ.pop("LDIS_BEDROCK_MODEL_ID", None)
+am = application.application.test_client()
+with am.session_transaction() as sess:
+    sess["login"], sess["role"], sess["auth_source"], sess["site"] = "am000000", "am", "manual", SITE2
+check("an area manager cannot ask for the evidence, or ask the AI",
+      am.get("/ld-management/cross-training/model/question?qid=rate:pack").status_code == 403
+      and am.post("/ld-management/cross-training/model/question-ask",
+                  data={"qid": "rate:pack", "ask": "x"}).status_code == 403)
+
 
 def answers_setting(key):
     db.set_current_site(SITE2)
@@ -1200,6 +1280,25 @@ def answers_setting(key):
     return json.loads(value) if value else None
 
 
+# The real tab, on sample data, handed the paper world's questions: the
+# planning site holds no data at this point, so it would ask nothing.
+
+
+def with_questions(scenario="general"):
+    view = real_view(scenario)
+    view["sample"], view["questions"] = False, qs
+    return view
+
+
+application.build_standards_view = with_questions
+try:
+    qpage = fc.get("/ld-management/cross-training?tab=model&mview=config&sample=1",
+                   follow_redirects=True).get_data(as_text=True)
+finally:
+    application.build_standards_view = real_view
+check("each open question can be asked about in place, outside the one Save",
+      'class="xs-q-ask"' in qpage and 'class="xs-q-askbox"' in qpage and 'name="ask' not in qpage
+      and "/model/question?" in qpage, qpage.count('data-qid='))
 fc.post("/ld-management/cross-training/model/answer", data={"qid": "owner:smart paper", "value": "Pack Singles",
                                                              "process": "Smart Paper", "question": "Who owns it?"})
 check("answering who owns a process sets the owner, and keeps the answer",

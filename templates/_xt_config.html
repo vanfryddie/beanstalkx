@@ -37,9 +37,83 @@
           <input type="text" name="note__{{ q.id }}" maxlength="1000" placeholder="{{ 'Prime Day = 07-08 to 07-12 protect' if q.kind == 'season' else 'In your words (optional)' }}"></label>
         {% endif %}
       </div>
+      {#- Asking back: the evidence the question rests on, and a question of
+          your own to the AI about it. Nothing here has a name, so the
+          Configuration form's one Save never sends it. -#}
+      <details class="xs-q-ask" data-qid="{{ q.id }}">
+        <summary>Ask about this</summary>
+        <div class="xs-q-evidence" aria-live="polite"><p class="xi-dim">Loading the evidence…</p></div>
+        <div class="xs-q-askrow">
+          <label class="xs-q-field xs-q-note"><span class="sr-only">Your question</span>
+            <input type="text" class="xs-q-askbox" maxlength="500"
+                   placeholder="{{ 'e.g. Which departments are these cross-trainees from?' if q.kind == 'rate' else 'Ask a question about this' }}"></label>
+          <button type="button" class="btn btn-ghost btn-sm xs-q-askbtn">Ask</button>
+        </div>
+        <div class="xs-q-reply" aria-live="polite"></div>
+      </details>
     </li>
     {% endfor %}
   </ol>
+  <script>
+  (function () {
+    var evidenceUrl = {{ url_for('xt_question_evidence', weeks=v.weeks, basis=v.basis) | tojson }};
+    var askUrl = {{ url_for('xt_question_ask', weeks=v.weeks, basis=v.basis) | tojson }};
+    document.querySelectorAll('#xs-questions .xs-q-ask').forEach(function (box) {
+      var qid = box.getAttribute('data-qid');
+      var target = box.querySelector('.xs-q-evidence');
+      var reply = box.querySelector('.xs-q-reply');
+      var input = box.querySelector('.xs-q-askbox');
+      var button = box.querySelector('.xs-q-askbtn');
+      var loaded = false;
+      box.addEventListener('toggle', function () {
+        if (!box.open || loaded) { return; }
+        loaded = true;
+        fetch(evidenceUrl + (evidenceUrl.indexOf('?') < 0 ? '?' : '&') + 'qid=' + encodeURIComponent(qid),
+              {credentials: 'same-origin'})
+          .then(function (r) { return r.ok ? r.json() : {}; })
+          .catch(function () { return {}; })
+          .then(function (d) {
+            if (d.html) { target.innerHTML = d.html; }
+            else { target.textContent = 'The evidence could not be loaded just now.'; loaded = false; }
+          });
+      });
+      function ask() {
+        var text = input.value.trim();
+        if (!text) { return; }
+        button.disabled = true;
+        reply.textContent = 'Asking…';
+        var body = new URLSearchParams({qid: qid, ask: text});
+        fetch(askUrl, {method: 'POST', credentials: 'same-origin', body: body})
+          .then(function (r) { return r.ok ? r.json() : {}; })
+          .catch(function () { return {}; })
+          .then(function (d) {
+            button.disabled = false;
+            reply.textContent = '';
+            var lines = (d && d.answer) || [];
+            if (!lines.length) {
+              reply.textContent = (d && d.note) || 'No answer the figures support.';
+              return;
+            }
+            var p = document.createElement('p');
+            p.className = 'xs-q-answer-text';
+            p.textContent = lines.join(' ');
+            reply.appendChild(p);
+            if (d.dropped) {
+              var n = document.createElement('p');
+              n.className = 'xi-dim';
+              n.textContent = d.dropped + ' sentence(s) quoting figures the data does not hold were left out.';
+              reply.appendChild(n);
+            }
+          });
+      }
+      button.addEventListener('click', ask);
+      // Enter here asks; it must not submit the Configuration form.
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); ask(); }
+      });
+    });
+  })();
+  </script>
   {% else %}
   <p class="xs-sub">No open questions: nothing the arithmetic can see is missing.</p>
   {% endif %}

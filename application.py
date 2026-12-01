@@ -6111,7 +6111,9 @@ people are already trained, prefer holding over cutting and re-training, and do 
 beyond what the coverage curve shows is useful.
 - Staffing policies are hard limits. A process marked home_only is staffed by its home department \
 only: the answer is "remove" (and a hire figure if the home team is short), never a target from \
-another department. Never name a department that is not in that standard's sources or options.
+another department. Never name a department that is not in that standard's sources or options. \
+A standard marked home_standard counts the home department's own people trained in its process \
+("home_trained"): keep it (or hire if the home team is short), never remove or switch it.
 - Feedback and track record are evidence: a manager's reason that still applies should change \
 your answer; applied recommendations that under-delivered mean be more cautious there. The \
 managers' answers to the model's questions ("site_answers") are facts about the site.
@@ -6208,6 +6210,7 @@ def _xt_predict_payload(view):
             "current_target": c["target"], "sources": c.get("sources"),
             "trained_now_by_source": c.get("trained_by_source"),
             "policy_allowed_departments": c.get("policy"), "home_only": c.get("home_only"),
+            "home_standard": c.get("home_standard"), "home_trained": c.get("home_trained"),
             "not_allowed_by_policy": c.get("disallowed") or None,
             "replay": {"verdict": c["verdict"], "new_target": c.get("new_target"),
                        "held_from": c.get("held_from"), "hire": c.get("hire"),
@@ -6331,6 +6334,94 @@ def xt_standards_predict():
     except Exception:
         application.logger.exception("Standards prediction failed")
         return jsonify({"status": "error", "note": CLM_LLM_UNAVAILABLE["error"], "stored": 0, "pending": 0})
+
+
+# A question asked back about one of the Configuration questions. The
+# manager sees the evidence the question rests on (who, from where, how
+# the owner was decided); the model, where it is on, answers from that
+# evidence alone, never from logins, and its sentences are vetted like
+# every other generated sentence.
+CLM_LLM_SYSTEM_QUESTION = """You answer a site manager's question about one gap a cross-training \
+replay found at an Amazon fulfilment centre. Use only the evidence given. Quote no number that is \
+not in it. If the evidence cannot answer the question, say plainly what data would. Reply as JSON: \
+{"answer": ["sentence", ...]} with at most five short sentences."""
+
+
+def _xt_question_context(qid):
+    """The view, the question and the evidence behind it, for qid."""
+    view = build_standards_view(request.args.get("scenario") or request.form.get("scenario") or "general")
+    prep = view.get("_prep")
+    question = next((q for q in view.get("questions") or [] if q["id"] == qid), None)
+    kind, _, rest = (qid or "").partition(":")
+    process = rest.split("|")[0]
+    evidence = {}
+    if prep is not None and kind in ("rate", "owner", "thin", "name") and process:
+        evidence["breakdown"] = xt_planning.rate_breakdown(prep, process)
+        if kind == "rate":
+            evidence["departments"] = xt_planning.department_xt_index(prep)
+    return view, question, evidence
+
+
+@application.route("/ld-management/cross-training/model/question")
+def xt_question_evidence():
+    """The evidence behind one question, as a fragment the page drops in
+    under it. No reload: the Configuration form stays one form."""
+    login_id = _require_login()
+    if not login_id:
+        return jsonify({"status": "login"}), 401
+    if not _can_manage_xt_definitions(login_id, _effective_role()):
+        return jsonify({"status": "denied"}), 403
+    qid = request.args.get("qid") or ""
+    view, question, evidence = _xt_question_context(qid)
+    people = (evidence.get("breakdown") or {}).get("people") or []
+    areas, area_names = {}, db.get_area_departments()
+    if people:
+        conn = db.get_db()
+        logins = [p["login"] for p in people[:25]]
+        marks = ",".join("?" * len(logins))
+        for r in conn.execute(f"SELECT employee_login, full_name, management_area_id FROM employee_roster "
+                              f"WHERE lower(employee_login) IN ({marks})", [x.lower() for x in logins]).fetchall():
+            areas[r["employee_login"].lower()] = {"name": r["full_name"], "area": r["management_area_id"]}
+        conn.close()
+    html = render_template("_xt_question_evidence.html", q=question, ev=evidence, areas=areas,
+                           area_names=area_names, llm=bedrock_client.enabled(), weeks=view.get("weeks"))
+    return jsonify({"status": "ok", "html": html})
+
+
+@application.route("/ld-management/cross-training/model/question-ask", methods=["POST"])
+def xt_question_ask():
+    """A manager's own question about one of the model's questions,
+    answered by the language model from that question's evidence."""
+    login_id = _require_login()
+    if not login_id:
+        return jsonify({"status": "login"}), 401
+    if not _can_manage_xt_definitions(login_id, _effective_role()):
+        return jsonify({"status": "denied"}), 403
+    asked = (request.form.get("ask") or "").strip()[:500]
+    if not asked:
+        return jsonify({"status": "empty", "answer": []})
+    if not bedrock_client.enabled():
+        return jsonify({"status": "off", "answer": [],
+                        "note": "The AI is off here; the evidence above is what the data says."})
+    try:
+        view, question, evidence = _xt_question_context(request.form.get("qid") or "")
+        if question is None:
+            return jsonify({"status": "gone", "answer": [], "note": "That question is no longer open."})
+        shared = {k: v for k, v in evidence.items()}
+        if shared.get("breakdown"):
+            # People are counted, never named, outside this server.
+            shared["breakdown"] = dict(shared["breakdown"], people=len(shared["breakdown"]["people"]))
+        payload = {"question_from_the_model": question["text"], "why_it_was_asked": question["why"],
+                   "manager_asks": asked, "evidence": shared, "window_weeks": view.get("weeks")}
+        answer, status = bedrock_client.ask_json(CLM_LLM_SYSTEM_QUESTION, payload, max_tokens=900)
+        if status not in ("ok", "cached") or not isinstance(answer, dict):
+            return jsonify({"status": status, "answer": [], "note": CLM_LLM_UNAVAILABLE.get(status, "unavailable")})
+        sentences = [x for x in (answer.get("answer") or []) if isinstance(x, str)]
+        kept, dropped = _clm_vet_reasons(sentences, _clm_numbers(payload), 5)
+        return jsonify({"status": "ok", "answer": kept, "dropped": dropped})
+    except Exception:
+        application.logger.exception("Question ask failed")
+        return jsonify({"status": "error", "answer": [], "note": CLM_LLM_UNAVAILABLE["error"]})
 
 
 def _xt_ai_label(p):
@@ -8598,11 +8689,13 @@ def fclm_streams_save():
             return back
         note = ""
     db.save_fclm_streams(rows, login_id)
-    result = db.reapply_fclm_streams(login_id)
+    # A season of history takes too long to attribute again inside one
+    # request on RDS; it runs in the background and the card says when.
+    db.reapply_fclm_streams_async(login_id, on_done=_XT_PREP_CACHE.clear)
     _XT_PREP_CACHE.clear()
     flash(f"Stream map saved: {len(rows)} streams in {len({r['process'] for r in rows})} processes. "
-          f"{result['days']} stored day(s) and {result['weeks']} week(s) attributed again"
-          f"{', trained status rebuilt' if result.get('hours') == 'complete' else ''}.{note}", "success")
+          f"New reads use it now; the stored history is being attributed again in the background, and "
+          f"trained status rebuilt after it.{note}", "success")
     return back
 
 
@@ -8618,7 +8711,7 @@ def fclm_rename_save():
         return redirect(url_for("login"))
     if _effective_role() not in ADMIN_TIER_ROLES:
         return _deny("Only admins and trainers can rename processes.")
-    jobs = db.sql_job_names()
+    jobs = db.process_names_allowed()
     renames, problems = {}, []
     for i in range(int(request.form.get("rename_rows") or 0)):
         old = (request.form.get(f"old_{i}") or "").strip()
@@ -8645,6 +8738,66 @@ def fclm_rename_save():
     if problems:
         flash("Not renamed: " + "; ".join(problems) + ".", "warning")
     return redirect(url_for("ld_settings", tab="data") + "#fclm-rename")
+
+
+@application.route("/fclm/groups", methods=["POST"])
+def fclm_groups_save():
+    """Processes made of several SQL jobs — every group on the card saved
+    at once. Stored names follow at once; the FCLM history is attributed
+    again in the background."""
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if _effective_role() not in ADMIN_TIER_ROLES:
+        return _deny("Only admins and trainers can group processes.")
+    back = redirect(url_for("ld_settings", tab="data") + "#fclm-groups")
+    jobs = db.sql_job_names()
+    groups, renamed, problems, taken = {}, {}, [], {}
+    for i in range(int(request.form.get("group_rows") or 0)):
+        name = (request.form.get(f"gname_{i}") or "").strip()[:120]
+        orig = (request.form.get(f"gorig_{i}") or "").strip()
+        chosen = [j for j in request.form.getlist(f"gjobs_{i}") if j]
+        if request.form.get(f"gremove_{i}") or (request.form.get(f"gsuggest_{i}") and not request.form.get(f"gadd_{i}")):
+            continue
+        if not name and not chosen:
+            continue
+        label = name or f"row {i + 1}"
+        unknown = [j for j in chosen if j not in jobs]
+        if not name:
+            problems.append(f"{label} needs a name")
+        elif len(chosen) < 2:
+            problems.append(f"{label} needs at least two jobs (one job is a rename, above)")
+        elif unknown:
+            problems.append(f"{label}: {', '.join(unknown)} is not a job in the SQL")
+        elif name in jobs and name not in chosen:
+            problems.append(f"{label} is already the name of another job")
+        elif name in groups:
+            problems.append(f"{label} is named twice")
+        elif any(j in taken for j in chosen):
+            clash = next(j for j in chosen if j in taken)
+            problems.append(f"{clash} is in both {taken[clash]} and {label}")
+        else:
+            groups[name] = sorted(chosen)
+            taken.update({j: name for j in chosen})
+            if orig and orig != name:
+                renamed[orig] = name
+    if problems:
+        flash("Nothing saved: " + "; ".join(problems[:6]) + ".", "warning")
+        return back
+    if groups == db.get_process_groups() and not renamed:
+        flash("Nothing changed in the groups.", "info")
+        return back
+    renames = db.save_process_groups(groups, renamed, login_id)
+    db.reapply_fclm_streams_async(login_id, on_done=_XT_PREP_CACHE.clear)
+    _XT_PREP_CACHE.clear()
+    if groups:
+        flash("Saved: " + "; ".join(f"{n} = {', '.join(j)}" for n, j in groups.items())
+              + (f". Renamed {', '.join(f'{o} → {n}' for o, n in list(renames.items())[:6])}" if renames else "")
+              + ". The stored FCLM history is being attributed again in the background.", "success")
+    else:
+        flash("No groups now: each job counts as itself. The stored FCLM history is being attributed again "
+              "in the background.", "success")
+    return back
 
 
 @application.route("/fclm/sync/settings", methods=["POST"])

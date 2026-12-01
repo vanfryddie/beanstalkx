@@ -12,7 +12,8 @@
   <strong>{{ rn.pending | length }} process name{{ 's' if rn.pending | length != 1 }} in LDIS {{ 'is' if rn.pending | length == 1 else 'are' }} not the SQL's yet</strong>
   <p class="xi-note">Process names throughout LDIS are the labour tool's SQL job names. These are still older names, and no
     single job fits them — some are several jobs in the SQL (Pack Singles is four), some none. Choose the job for each
-    and save once: it is renamed everywhere it is stored, and the FCLM history is attributed again.
+    and save once: it is renamed everywhere it is stored, and trained status follows. A name that is several jobs
+    (Pack Singles) can be made a group below instead.
     Leave one on “—” to decide later.</p>
   <form method="POST" action="{{ url_for('fclm_rename_save') }}">
     <input type="hidden" name="rename_rows" value="{{ rn.pending | length }}">
@@ -27,6 +28,7 @@
             <td><select name="new_{{ loop.index0 }}" aria-label="SQL job for {{ p.name }}">
                 <option value="">—</option>
                 {% if p.candidates %}<optgroup label="Likely">{% for j in p.candidates %}<option value="{{ j }}">{{ j }}</option>{% endfor %}</optgroup>{% endif %}
+                {% if rn.groups %}<optgroup label="Groups of jobs">{% for g in rn.groups %}<option value="{{ g }}">{{ g }}</option>{% endfor %}</optgroup>{% endif %}
                 <optgroup label="Every job in the SQL">{% for j in rn.jobs %}<option value="{{ j }}">{{ j }}</option>{% endfor %}</optgroup>
               </select></td>
           </tr>
@@ -44,6 +46,71 @@
     <ul>{% for e in rn.log | reverse %}<li>{{ e['from'] }} → <strong>{{ e['to'] }}</strong> <span class="xi-dim">{{ (e.at or '')[:10] }}{% if e.by %} · {{ e.by }}{% endif %}</span></li>{% endfor %}</ul>
   </details>
   {% endif %}
+</section>
+<section class="fsync fsync-groups" id="fclm-groups">
+  <strong>Processes made of several jobs</strong>
+  <p class="xi-note">Some LDIS processes are several jobs in the SQL — Pack Singles is SM MIX, SP - SM1 and SP - SM2.
+    A group counts every stream of its jobs as one process under the name you give it, and that name is used everywhere
+    LDIS stores one. Tick two or more jobs and save once.</p>
+  {% set rs = rn.reapply or {} %}
+  {% if rs.state == 'running' %}<p class="fsync-note-live">Attributing the stored FCLM history again with the new map,
+    in the background (started {{ (rs.started or '')[11:16] }} UTC). Pages show the old attribution until it finishes.</p>
+  {% elif rs.state == 'interrupted' %}<p class="fsync-warn">The last re-attribution of stored history did not finish.
+    Save the groups or the stream map again to run it.</p>
+  {% elif rs.state == 'failed' %}<p class="fsync-warn">The last re-attribution of stored history failed: {{ rs.error }}.</p>
+  {% elif rs.state == 'done' %}<p class="xi-dim">Stored history last attributed again {{ (rs.finished or '')[:16] | replace('T', ' ') }} UTC:
+    {{ rs.days }} day(s), {{ rs.weeks }} week(s).</p>{% endif %}
+  {#- A scrolling list of ticks rather than a multi-select: long job names
+      wrap instead of being cut off on a phone, and nobody has to know to
+      hold Ctrl. The chosen ones come first. -#}
+  {% macro job_picks(i, chosen, label) -%}
+  <div class="fsync-jobs" role="group" aria-label="Jobs in {{ label }}">
+    {% for j in chosen %}<label><input type="checkbox" name="gjobs_{{ i }}" value="{{ j }}" checked> {{ j }}</label>{% endfor %}
+    {% for j in rn.jobs if j not in chosen %}<label><input type="checkbox" name="gjobs_{{ i }}" value="{{ j }}"> {{ j }}</label>{% endfor %}
+  </div>
+  {%- endmacro %}
+  {% set existing = rn.groups.items() | list %}
+  {% set offered = rn.group_suggestions %}
+  <form method="POST" action="{{ url_for('fclm_groups_save') }}">
+    <input type="hidden" name="group_rows" value="{{ existing | length + offered | length + 1 }}">
+    <div class="dash-table-scroll">
+      <table class="xm-table fsync-group-table">
+        <thead><tr><th scope="col">Process name</th><th scope="col">Made of these SQL jobs</th><th scope="col"><span class="sr-only">Keep or remove</span></th></tr></thead>
+        <tbody>
+          {% for name, jobs in existing %}{% set i = loop.index0 %}
+          <tr>
+            <th scope="row"><input type="text" name="gname_{{ i }}" value="{{ name }}" maxlength="120" aria-label="Group name">
+              <input type="hidden" name="gorig_{{ i }}" value="{{ name }}"></th>
+            <td>{{ job_picks(i, jobs, name) }}</td>
+            <td><label class="xi-dim"><input type="checkbox" name="gremove_{{ i }}" value="1"> Remove</label></td>
+          </tr>
+          {% endfor %}
+          {% for g in offered %}{% set i = existing | length + loop.index0 %}
+          {% if not g.used and (loop.first or loop.previtem.used) %}
+          <tr class="fsync-more-head"><td colspan="3"><button type="button" class="btn btn-ghost btn-sm fsync-more"
+              aria-expanded="false" onclick="var open = this.getAttribute('aria-expanded') !== 'true';
+              this.setAttribute('aria-expanded', open); document.querySelectorAll('#fclm-groups .fsync-more-row').forEach(function (r) { r.hidden = !open; });">
+              Other FCLM paths with several jobs ({{ offered | rejectattr('used') | list | length }})</button></td></tr>
+          {% endif %}
+          <tr class="is-new{{ ' fsync-more-row' if not g.used }}" {{ 'hidden' if not g.used }}>
+            <th scope="row"><input type="text" name="gname_{{ i }}" value="{{ g.name }}" maxlength="120" aria-label="Group name">
+              <input type="hidden" name="gsuggest_{{ i }}" value="1"></th>
+            <td>{{ job_picks(i, g.jobs, g.name) }}
+              <span class="xi-dim">The FCLM path {{ g.name }} carries {{ g.jobs | join(', ') }}.</span></td>
+            <td><label title="Add this group"><input type="checkbox" name="gadd_{{ i }}" value="1"> Add</label></td>
+          </tr>
+          {% endfor %}
+          {% set i = existing | length + offered | length %}
+          <tr class="is-new">
+            <th scope="row"><input type="text" name="gname_{{ i }}" value="" maxlength="120" aria-label="New group name" placeholder="New group name"></th>
+            <td>{{ job_picks(i, [], 'the new group') }}</td>
+            <td></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="xc-actions"><button class="btn btn-gold btn-sm" type="submit">Save groups</button></div>
+  </form>
 </section>
 {% endif %}
 <details class="fsync fsync-streams" id="fclm-streams" {{ 'open' if fclm_unmapped }}>

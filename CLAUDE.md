@@ -240,6 +240,19 @@ feeds it an invented site for the **Sample data** toggle.
   nine million times on a cold load. The forecast table and labour mix
   are kept with the prepared data, and the paths are built once per
   request.
+- **A standard may name its process's own department** ("Chutings into
+  AFE - Induct"). Those people are veterans and lend nothing, but they
+  are who it counts: `trained_now` includes them, and a standard whose
+  only source is the home team is a `home_standard`, kept, with the
+  people still to train costed. Dropped as a source, it once showed
+  nobody trained and was told to remove itself.
+- **Questions can be asked back** ("Ask about this", no reload, outside
+  the one Save). `rate_breakdown` shows the owner and how it was decided
+  (`Prepared.owner_how`), cross-trainees by home department, and the
+  people with their Management Area; `department_xt_index` each
+  department's cross-trainees against veterans everywhere they work. A
+  typed question goes to the model with that evidence, people counted,
+  never named; its sentences are vetted.
 - **Questions** (`_xt_questions`, Configuration sub-tab) cover:
   - a missing owner, a policy matching nothing, contended spare, a large
     cross-trainee rate gap, a thin standard, other seasons.
@@ -312,6 +325,15 @@ holds a Midway session.
     stored volume and owner answers. A name that is several jobs (Pack
     Singles is four) or none waits for a manager's choice on Data Upload
     (`/fclm/rename`, one save).
+  - **A process can be several jobs** (`fclm_process_groups`: Pack Singles
+    is SM MIX, SP - SM1 and SP - SM2). Every stream of a group's jobs
+    counts as the group, and its name is as valid as a job's
+    (`process_names_allowed`). Saving renames stored names at once and
+    re-attributes history in the background (`reapply_fclm_streams_async`,
+    also used by the stream-map save): a season took about twenty
+    seconds locally, too close to the minute on RDS. The thread sets its
+    own site and uses pooled connections outside any request scope;
+    `reapply_state` shows running / done / failed / interrupted.
   - `suggest_sql_job` renames on its own only when certain. A name that
     is only the end of a job's name ("Pack" ends "VRET - Pack") counts
     only if no other job or function uses the word. Do not loosen it: a

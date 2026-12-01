@@ -18,6 +18,7 @@ from datetime import date, timedelta
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import application, db, xt_planning
+from werkzeug.datastructures import MultiDict
 from browser import chromium_path
 from playwright.sync_api import sync_playwright
 from werkzeug.serving import make_server
@@ -354,6 +355,18 @@ check("what the sync stored feeds the labour mix: RSP's own people as veterans, 
       and row["xt"]["pct"] is not None, row and (row["vet"], row["xt"], early))
 
 print("\n3. The routes")
+
+
+def wait_reapply(limit=60):
+    """Re-attributing stored history runs in the background after a map
+    or group save; wait for it as the page would, then read the result."""
+    t0 = time.time()
+    while time.time() - t0 < limit:
+        state = db.reapply_state()
+        if state.get("state") in ("done", "failed"):
+            return state
+        time.sleep(0.2)
+    return db.reapply_state()
 
 
 def client(role="admin", login="admin", site=SITE):
@@ -768,6 +781,7 @@ check("a stream the map does not have counts under its own name, and is listed t
 c = client()
 r = c.post("/fclm/streams", data={"mode": "add", "paste": f"process_id,function_id,job,process\n1999999,4399999999,New - Thing,{pick}"},
            follow_redirects=True)
+wait_reapply()
 check("a mapping pasted as CSV is added, and the day already read is attributed again without reading FCLM",
       "Stream map saved: 139 streams" in r.get_data(as_text=True) and day_processes(DAY3).get(pick) == (4.5, 300.0)
       and "Brand New Thing" not in day_processes(DAY3), day_processes(DAY3))
@@ -780,6 +794,7 @@ for i, row in enumerate(streams):
     if row["function_id"] == "4399999999":
         form[f"remove_{i}"] = "1"
 c.post("/fclm/streams", data=form)
+wait_reapply()
 got = day_processes(DAY3)
 check("edited in the table and saved once: a stream moved to its own process, one removed, history redone",
       got.get("Pick Multiflow") == (2.0, 210.0) and got.get(pick) == (1.0, 90.0) and "Brand New Thing" in got, got)
@@ -985,6 +1000,122 @@ conn = db.get_db()
 conn.execute("DELETE FROM associate_day WHERE employee_login LIKE ?", ("zqren%",))
 conn.commit()
 conn.close()
+
+print("\n3h. A process made of several jobs")
+# Pack Singles is three jobs in the SQL under one FCLM path. Renamed to
+# one of them (SM MIX), the other two's hours fell out of it (1 Dec). A
+# group counts every stream of its jobs as one process, under its name.
+wipe()
+db.set_current_site(SITE)
+db.record_fclm_roster(roster, taken_by="test")
+db.get_fclm_streams()
+conn = db.get_db()
+conn.execute("DELETE FROM app_settings WHERE key IN (?,?)", ("fclm_process_groups", "fclm_reapply_state"))
+conn.execute("DELETE FROM xt_standards")
+conn.execute("INSERT INTO xt_standards (sort_order, scenario, std_key, label, source, target, pct_early) "
+             "VALUES (?,?,?,?,?,?,?)", (1, "general", "zq-sm", "Pack Multis to SM MIX", "Pack Multis", "SM MIX", 2))
+conn.commit()
+conn.close()
+SM = {r["job"]: r for r in db.get_fclm_streams_raw() if r["job"] in ("SM MIX", "SP - SM1", "SP - SM2")}
+check("the seed map has the three jobs under one path", len(SM) == 3 and len({r["process_id"] for r in SM.values()}) == 1,
+      sorted(SM))
+DAY4 = (date.today() - timedelta(days=4)).isoformat()
+sm_rows = [{"employee_id": emp, "process_id": r["process_id"], "function_id": r["function_id"],
+            "function_name": r["function_name"], "paid_hours": h, "units": 100 * h}
+           for r, h in zip(SM.values(), (1.0, 2.0, 3.0))]
+db.record_fclm_day(DAY4, sm_rows, [], [], taken_by="test")
+check("ungrouped, each job is its own process", {"SM MIX", "SP - SM1", "SP - SM2"} <= set(day_processes(DAY4)),
+      day_processes(DAY4))
+db.set_app_setting("fclm_rename_log", json.dumps([{"from": "Pack Singles", "to": "SM MIX", "at": "2026-12-01", "by": "t"}]),
+                   "test")
+status = db.sql_rename_status()
+offer = next((g for g in status["group_suggestions"] if set(g["jobs"]) >= set(SM)), None)
+check("the path that carries several jobs is offered as a group, under the path's name",
+      offer is not None and offer["name"] == "Pack Singles", status["group_suggestions"][:3])
+check("and a path named as LDIS once named a process comes first; the rest wait behind a fold",
+      status["group_suggestions"][0] is offer and offer["used"]
+      and any(not g["used"] for g in status["group_suggestions"]), [(g["name"], g["used"]) for g in status["group_suggestions"][:4]])
+
+
+gc = client()
+idx = status["group_suggestions"].index(offer) if offer else 0
+form = {"group_rows": str(len(status["group_suggestions"]) + 1),
+        f"gname_{idx}": "Pack Singles", f"gsuggest_{idx}": "1", f"gadd_{idx}": "1"}
+data = list(form.items()) + [(f"gjobs_{idx}", j) for j in SM]
+for k, g in enumerate(status["group_suggestions"]):
+    if k != idx:
+        data += [(f"gname_{k}", g["name"]), (f"gsuggest_{k}", "1")] + [(f"gjobs_{k}", j) for j in g["jobs"]]
+t0 = time.time()
+r = gc.post("/fclm/groups", data=MultiDict(data), follow_redirects=True)
+answered = time.time() - t0
+state = wait_reapply()
+check("saving answers at once; the history is attributed again in the background",
+      "being attributed again in the background" in r.get_data(as_text=True) and state.get("state") == "done",
+      (round(answered, 2), state))
+check("the group is stored, and only the suggestion that was ticked",
+      db.get_process_groups() == {"Pack Singles": sorted(SM)}, db.get_process_groups())
+check("every stream of its jobs counts as the group", all(db.fclm_stream_map()[(r["process_id"], r["function_id"])]
+                                                          == "Pack Singles" for r in SM.values()))
+got = day_processes(DAY4)
+check("and the stored day has one process with all three jobs' hours",
+      "Pack Singles" in got and abs(got["Pack Singles"][0] - 6.0) < 1e-6
+      and not {"SM MIX", "SP - SM1", "SP - SM2"} & set(got), got)
+conn = db.get_db()
+target = conn.execute("SELECT target FROM xt_standards").fetchone()["target"]
+conn.close()
+check("a standard renamed to one of its jobs carries the group's name now", target == "Pack Singles", target)
+check("the group's name is a valid process name: nothing asks to rename it",
+      not any(p["name"] == "Pack Singles" for p in db.sql_rename_status()["pending"]))
+html = gc.get("/ld-management/settings?tab=data").get_data(as_text=True)
+check("the card shows the group and when the history was last attributed",
+      'value="Pack Singles"' in html and "Stored history last attributed again" in html)
+bad = gc.post("/fclm/groups", data=MultiDict([("group_rows", "2"), ("gname_0", "Pack Singles"), ("gorig_0", "Pack Singles")]
+              + [("gjobs_0", j) for j in SM] + [("gname_1", "Other"), ("gjobs_1", "SM MIX"), ("gjobs_1", "RSP - AR Pick")]),
+              follow_redirects=True).get_data(as_text=True)
+check("a job in two groups is refused, and nothing is saved",
+      "SM MIX is in both Pack Singles and Other" in bad and db.get_process_groups() == {"Pack Singles": sorted(SM)})
+bad = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Solo"), ("gjobs_0", "SM MIX")]),
+              follow_redirects=True).get_data(as_text=True)
+check("so is a group of one job", "needs at least two jobs" in bad)
+bad = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "RSP - AR Pick"), ("gjobs_0", "SM MIX"),
+                                    ("gjobs_0", "SP - SM1")]), follow_redirects=True).get_data(as_text=True)
+check("and a group named as another job", "already the name of another job" in bad)
+r = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Pack Singles"), ("gorig_0", "Pack Singles"),
+                                  ("gremove_0", "1")] + [("gjobs_0", j) for j in SM]), follow_redirects=True)
+wait_reapply()
+got = day_processes(DAY4)
+check("removed, each job counts as itself again, history included",
+      not db.get_process_groups() and {"SM MIX", "SP - SM1", "SP - SM2"} <= set(got) and "Pack Singles" not in got, got)
+# Two saves while a run is going: one more run after it, never a second
+# run beside it, which could finish last with the old map.
+runs = []
+real_reapply = db.reapply_fclm_streams
+
+
+def slow_reapply(by=None):
+    runs.append(threading.current_thread().name)
+    time.sleep(0.4)
+    return {"days": 0, "weeks": 0, "hours": "nothing"}
+
+
+db.reapply_fclm_streams = slow_reapply
+try:
+    t1 = db.reapply_fclm_streams_async("test")
+    time.sleep(0.1)
+    t2 = db.reapply_fclm_streams_async("test")
+    t3 = db.reapply_fclm_streams_async("test")
+    t1.join()
+finally:
+    db.reapply_fclm_streams = real_reapply
+check("saves during a run queue one more run on the same thread, never a second run beside it",
+      t1 is t2 is t3 and len(runs) == 2 and db.reapply_state().get("state") == "done", (len(runs), db.reapply_state()))
+conn = db.get_db()
+conn.execute("DELETE FROM xt_standards")
+conn.execute("DELETE FROM app_settings WHERE key IN (?,?,?)", ("fclm_process_groups", "fclm_reapply_state",
+                                                              "fclm_rename_log"))
+conn.commit()
+conn.close()
+wipe()
 
 print("\n4. The whole loop, in a browser")
 wipe()

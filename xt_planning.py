@@ -172,12 +172,18 @@ class Prepared:
         # otherwise whichever department most of its trained people
         # belong to — the same derivation the Retention tab uses.
         self.owner = {}
+        # How each owner was decided, for a manager asking "why is this
+        # department the home team here?": the volume data's department,
+        # where most of its trained people sit, or a manager's answer.
+        self.owner_how = {}
         for p in self.process_names:
             if owner_votes.get(p):
                 self.owner[p] = _key(owner_votes[p].most_common(1)[0][0])
+                self.owner_how[p] = "volume"
             else:
                 homes = Counter(self.home_key[l] for l in self.trained.get(p, ()) if l in self.home)
                 self.owner[p] = homes.most_common(1)[0][0] if homes else None
+                self.owner_how[p] = "trained" if homes else None
                 if self.owner[p]:
                     self.departments.setdefault(self.owner[p], self.owner[p])
         # A manager's answer to "which department owns this process?"
@@ -186,6 +192,7 @@ class Prepared:
         for process, dept in (data.get("owner_overrides") or {}).items():
             if process and dept:
                 self.owner[_key(process)] = _key(dept)
+                self.owner_how[_key(process)] = "answer"
                 self.departments.setdefault(_key(dept), dept)
         self.owned = defaultdict(list)
         for p, dept in self.owner.items():
@@ -517,6 +524,86 @@ def protected_season_near(day, seasons, weeks):
     return None
 
 
+def rate_breakdown(prep, process):
+    """Who works a process over the window, as the replay splits them:
+    the owner and how it was decided, veterans, cross-trainees by home
+    department, the people themselves, and anyone with no home department
+    on record. For a manager asking a question back — "which cross-trainees,
+    from where?" — rather than taking a rate gap on trust."""
+    process = _key(process)
+    owner = prep.owner.get(process)
+    groups = defaultdict(lambda: {"units": 0.0, "hours": 0.0, "people": set()})
+    people = defaultdict(lambda: {"units": 0.0, "hours": 0.0})
+    for d, s, rows in prep.work_by_process.get(process, ()):
+        if not (prep.window_start <= d < prep.window_end):
+            continue
+        for login, u, h in rows:
+            home = prep.home_key.get(login, "")
+            group = "vet" if home and home == owner else (home or "")
+            g = groups[group]
+            g["units"] += u
+            g["hours"] += h
+            g["people"].add(login)
+            if group != "vet":
+                people[(login, home)]["units"] += u
+                people[(login, home)]["hours"] += h
+    vet = groups.get("vet")
+    vet_rate = round(vet["units"] / vet["hours"], 1) if vet and vet["hours"] else None
+
+    def row(dept, g):
+        rate = round(g["units"] / g["hours"], 1) if g["hours"] else None
+        return {"department": prep.departments.get(dept, dept) if dept else None, "people": len(g["people"]),
+                "hours": round(g["hours"], 1), "rate": rate,
+                "pct_of_vet": round(100 * rate / vet_rate) if rate and vet_rate else None}
+    return {
+        "process": prep.process_names.get(process, process),
+        "owner": prep.departments.get(owner, owner) if owner else None,
+        "owner_how": prep.owner_how.get(process),
+        "vet": row("vet", vet) if vet else None,
+        "by_dept": sorted((row(d, g) for d, g in groups.items() if d not in ("vet", "")),
+                          key=lambda r: -r["hours"]),
+        "no_home": row("", groups[""]) if "" in groups else None,
+        "people": sorted(({"login": login, "department": prep.departments.get(home, home) if home else None,
+                           "hours": round(v["hours"], 1),
+                           "rate": round(v["units"] / v["hours"], 1) if v["hours"] else None}
+                          for (login, home), v in people.items()), key=lambda r: -r["hours"]),
+    }
+
+
+def department_xt_index(prep):
+    """Each department's people as cross-trainees across every process
+    they work outside their own, against that process's veterans: the
+    units they made over the units veterans would have made in the same
+    hours. Weighted by hours, so a department's few hours on a hard
+    process do not outweigh its many on an easy one. Answers "are some
+    departments' cross-trainees much better than others'?"."""
+    totals = defaultdict(lambda: {"units": 0.0, "expected": 0.0, "hours": 0.0, "processes": set(),
+                                  "people": set()})
+    for process, entries in prep.work_by_process.items():
+        owner = prep.owner.get(process)
+        vet_rate = prep.rate(process, "vet")[0]
+        if not owner or not vet_rate:
+            continue
+        for d, s, rows in entries:
+            if not (prep.window_start <= d < prep.window_end):
+                continue
+            for login, u, h in rows:
+                home = prep.home_key.get(login, "")
+                if not home or home == owner or not h:
+                    continue
+                t = totals[home]
+                t["units"] += u
+                t["expected"] += h * vet_rate
+                t["hours"] += h
+                t["processes"].add(process)
+                t["people"].add(login)
+    out = [{"department": prep.departments.get(d, d), "hours": round(t["hours"], 1), "people": len(t["people"]),
+            "processes": len(t["processes"]),
+            "pct_of_vet": round(100 * t["units"] / t["expected"]) if t["expected"] else None}
+           for d, t in totals.items() if t["hours"] >= 10]
+    return sorted(out, key=lambda r: -(r["pct_of_vet"] or 0))
+
+
 def day_filter(prep, settings, scenario):
     """Which past days a judgement may draw on. Judged during a season,
     only that season's days (a peak week is not a normal week); judged
@@ -577,7 +664,17 @@ def evaluate_cell(prep, process, shift, current_target, sources, settings, scena
         return r or xt_all or vet_rate
 
     allowed = policy_for(prep, process, settings)
-    named = [_key(S) for S in sources if _key(S) and _key(S) != owner]
+    named_all = [_key(S) for S in sources if _key(S)]
+    named = [S for S in named_all if S != owner]
+    # A standard can name the process's own department: "how many of
+    # Chutings' people are trained in AFE - Induct". Those people are its
+    # veterans, already in the replay as such, so they lend nothing — but
+    # they are who the standard counts. Dropped as a source, a standard
+    # whose only allowed source is the home team showed nobody trained and
+    # was told to remove itself (1 Dec).
+    home_named = bool(owner) and owner in named_all
+    if home_named and allowed is not None:
+        allowed = set(allowed) | {owner}
     # A source the policy does not allow contributes nobody: the standard
     # can say what it likes, the floor will not staff it that way.
     source_keys = [S for S in named if allowed is None or S in allowed]
@@ -607,11 +704,13 @@ def evaluate_cell(prep, process, shift, current_target, sources, settings, scena
         "basis": "scenario" if scenario is not None else "history",
         "calibration": margin, "bar": bar,
         "policy": sorted(prep.departments.get(d, d) for d in allowed) if allowed is not None else None,
-        "home_only": allowed is not None and not (allowed - {owner}),
+        "home_only": allowed is not None and not (allowed - {owner}) and not home_named,
+        "home_standard": home_named and not source_keys,
         "disallowed": [prep.departments.get(S, S) for S in disallowed],
         "season_note": season_note, "train_hours": train_hours, "hourly_cost": hourly,
-        "trained_now": trained_now(source_keys),
-        "trained_by_source": {prep.departments.get(S, S): trained_now([S]) for S in source_keys},
+        "trained_now": trained_now(source_keys + ([owner] if home_named else [])),
+        "trained_by_source": {prep.departments.get(S, S): trained_now([S])
+                              for S in ([owner] if home_named else []) + source_keys},
         "weights": dict(weights),
         "rules": sorted({(prep.departments.get(d, d), wd) for (d, sh, wd) in prep.lend_blocks
                          if d in [_key(x) for x in sources] and sh in (shift, "*")}),
@@ -647,6 +746,22 @@ def evaluate_cell(prep, process, shift, current_target, sources, settings, scena
     # The replayed shifts themselves, for the per-shift evidence and the
     # shared-spare check across standards. Never sent to the model.
     cell["_days"] = days
+    if cell["home_standard"]:
+        # The home team's own depth on its process. Nobody lends, so there is
+        # no cross-training target to move; what can be short is the number
+        # of its people trained against the standard, and, past that,
+        # headcount in the department itself.
+        home_trained = trained_now([owner])
+        gap = max(0, current_target - home_trained)
+        if coverage < bar:
+            owner_share = sum(d["owner_share"] for d in days) / len(days)
+            for extra in range(1, 400):
+                if _coverage(days, 0, {}, extra_vets=extra, owner_share=owner_share, vet_rate=vet_rate) >= bar:
+                    cell["hire"] = extra
+                    break
+        cell.update(verdict="hire" if cell.get("hire") else "keep", alternative=None, new_target=None,
+                    home_trained=home_trained, new_trainees=gap, training_hours=gap * train_hours, options=[])
+        return cell
     if not explore:
         # A re-check of one proposed target and source: coverage and
         # training are all it needs, not the search for alternatives.
@@ -1072,11 +1187,18 @@ def evidence(cell):
     if cell["verdict"] == "decrease":
         lines.append(f"Peak use was {cell['peak_xt']} cross-trainees on one shift"
                      f"{' in the history' if cell.get('basis') == 'scenario' else ''}.")
-    if cell["verdict"] == "hire":
+    if cell["verdict"] == "hire" and not cell.get("home_standard"):
         lines.append(f"Even with all {cell['cap']} people in the source departments trained, coverage "
                      f"reaches {round((cell.get('best_coverage') or 0) * 100)}%. About "
                      f"{cell.get('hire', '?')} more veterans in {cell['owner']} would reach the bar.")
-    if cell.get("home_only"):
+    if cell.get("home_standard"):
+        lines.append(f"{cell['owner']} staffs {cell['process']} with its own people: {cell['home_trained']} of them on "
+                     f"{cell['shift']}s are trained in it, against a target of {cell['target']}."
+                     + (f" To reach it, train {cell['new_trainees']} more." if cell.get("new_trainees") else ""))
+        if cell.get("hire"):
+            lines.append(f"Even so, coverage is {round((cell.get('coverage') or 0) * 100)}%: about {cell['hire']} "
+                         f"more {'person' if cell['hire'] == 1 else 'people'} in {cell['owner']} would reach the bar.")
+    elif cell.get("home_only"):
         who = " or ".join(cell["policy"]) or cell["owner"]
         lines.append(f"By policy only {who} staffs {cell['process']}: no cross-trainees here"
                      + (f"; about {cell['hire']} more people would be needed in {who}." if cell.get("hire") else "."))
