@@ -105,6 +105,19 @@ Request-scoped connection reuse (`begin_request_scope` /
 `end_request_scope`) makes `close()` a no-op inside a request so a page
 that calls a hundred helpers opens one connection.
 
+**No request may run past sixty seconds.** The load balancer and nginx
+both give up there, whatever gunicorn's 120 allows; the work is cut off
+half done (1 Dec: the AI round, and the rename save).
+- Write in sets, not rows: `_rename_rows` is three statements per table,
+  `_insert_rows` a few hundred rows an INSERT. Row-by-row renaming was
+  112,000 round trips for one busy process.
+- `/model/standards-predict` sends one round of calls inside
+  `XT_PREDICT_BUDGET` (45 s), drops what is late, halves the next batch,
+  and the page asks again (`retry`). Its threads call the model only:
+  the site is per-thread, so they never touch the database.
+- A rename does not re-derive FCLM history: it renames the stored rows
+  and the mappings, and rebuilds trained status.
+
 ## Uploads
 
 Every ingestion function reads headers through `_ci_row()` — **CSV column

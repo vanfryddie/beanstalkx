@@ -891,6 +891,101 @@ conn.commit()
 conn.close()
 wipe()
 
+print("\n3g. A rename is a few statements, not two a row")
+# Renaming went row by row, two round trips a row; renaming a busy process
+# over a season of associate days on RDS ran past the load balancer's
+# minute and was cut off half done (1 Dec). The old version is kept here
+# as the reference: the same rows, renamed both ways, must come out the
+# same, clashes added together included.
+
+
+def rename_rows_by_row(conn, table, key_cols, value_cols, old, new):
+    rows = [dict(r) for r in conn.execute(f"SELECT * FROM {table} WHERE process = ?", (old,)).fetchall()]
+    for r in rows:
+        where = " AND ".join(f"{c} = ?" for c in key_cols)
+        params = [r[c] for c in key_cols]
+        clash = conn.execute(f"SELECT * FROM {table} WHERE process = ? AND {where}", [new] + params).fetchone()
+        if clash:
+            sets = ", ".join(f"{c} = COALESCE({c}, 0) + ?" for c in value_cols)
+            if sets:
+                conn.execute(f"UPDATE {table} SET {sets} WHERE process = ? AND {where}",
+                             [r[c] or 0 for c in value_cols] + [new] + params)
+            conn.execute(f"DELETE FROM {table} WHERE process = ? AND {where}", [old] + params)
+        else:
+            conn.execute(f"UPDATE {table} SET process = ? WHERE process = ? AND {where}", [new, old] + params)
+    return len(rows)
+
+
+def seed_days():
+    conn = db.get_db()
+    conn.execute("DELETE FROM associate_day WHERE employee_login LIKE ?", ("zqren%",))
+    for i in range(40):
+        for proc in (("Old Name",) if i % 3 else ("Old Name", "New Name")):
+            conn.execute("INSERT INTO associate_day (work_date, shift, employee_login, process, units, hours) "
+                         "VALUES (?,?,?,?,?,?)", (f"2026-10-{1 + i % 20:02d}", "early" if i < 20 else "late",
+                                                  f"zqren{i % 7}", proc, 10.0 + i, 1.5 + i / 10))
+    conn.commit()
+    conn.close()
+
+
+def read_days():
+    conn = db.get_db()
+    out = sorted((r["work_date"], r["shift"], r["employee_login"], r["process"], round(r["units"], 4),
+                  round(r["hours"], 4)) for r in conn.execute(
+        "SELECT * FROM associate_day WHERE employee_login LIKE ?", ("zqren%",)).fetchall())
+    conn.close()
+    return out
+
+
+db.set_current_site(SITE)
+results = []
+for fn in (rename_rows_by_row, db._rename_rows):
+    seed_days()
+    before = len(read_days())
+    conn = db.get_db()
+    n = fn(conn, "associate_day", ["work_date", "shift", "employee_login"], ["units", "hours"], "Old Name", "New Name")
+    conn.commit()
+    conn.close()
+    results.append((n, read_days()))
+check("renamed by statements, the rows come out exactly as renamed row by row",
+      results[0] == results[1] and before > len(results[1][1]), (results[0][0], results[1][0], before,
+                                                                  len(results[0][1]), len(results[1][1])))
+check("and nothing keeps the old name", not [r for r in results[1][1] if r[3] == "Old Name"])
+merged = [r for r in results[1][1] if r[3] == "New Name"]
+check("a clash is added into the new-named row, not dropped",
+      round(sum(r[4] for r in merged), 4) == round(sum(10.0 + i for i in range(40) for _ in
+                                                        ((0,) if i % 3 else (0, 1))), 4),
+      round(sum(r[4] for r in merged), 4))
+# Derived days are written a few hundred rows to an INSERT: one INSERT a
+# row was most of why re-deriving a season after a stream-map save ran
+# past the minute. 250 rows cross two chunk boundaries.
+rows = [("2026-10-05", "early", f"zqren{i:03d}", "Batch Name", "Fn", float(i), i / 100, "fclm", "now")
+        for i in range(250)]
+conn = db.get_db()
+conn.execute("DELETE FROM associate_day WHERE employee_login LIKE ?", ("zqren%",))
+calls = [0]
+
+
+class Counting:
+    # sqlite3's connection will not take a patched execute; count through this.
+    def execute(self, *a, **k):
+        calls[0] += 1
+        return conn.execute(*a, **k)
+
+
+db._insert_rows(Counting(), "associate_day", ["work_date", "shift", "employee_login", "process", "fclm_function",
+                                              "units", "hours", "source", "uploaded_at"], rows)
+conn.commit()
+back = conn.execute("SELECT COUNT(*) AS n, SUM(units) AS u FROM associate_day WHERE employee_login LIKE ?",
+                    ("zqren%",)).fetchone()
+conn.close()
+check("many rows go in a few statements, every one of them intact",
+      calls[0] == 3 and back["n"] == 250 and round(back["u"], 2) == float(sum(range(250))), (calls[0], dict(back)))
+conn = db.get_db()
+conn.execute("DELETE FROM associate_day WHERE employee_login LIKE ?", ("zqren%",))
+conn.commit()
+conn.close()
+
 print("\n4. The whole loop, in a browser")
 wipe()
 db.set_current_site(SITE)

@@ -308,7 +308,7 @@
   var url = {{ url_for('xt_standards_predict', scenario=scenario, dept=v.department or '', eval_shift=v.shift or '',
                        weeks=v.weeks, basis=v.basis, sample='1' if v.sample else '') | tojson }};
   var status = document.getElementById('xs-ai-status');
-  var storedAny = false;
+  var storedAny = false, retries = 0;
   function step() {
     fetch(url, {credentials: 'same-origin'})
       .then(function (r) { return r.ok ? r.json() : {status: 'error', stored: 0}; })
@@ -319,6 +319,9 @@
           if (status) { status.firstElementChild.textContent = 'The AI is working on ' + data.pending + ' more…'; }
           return step();
         }
+        // A round that ran out of time sends smaller batches next; try
+        // again a few times before saying the model is too slow.
+        if (!data.stored && data.retry && retries < 3) { retries += 1; return step(); }
         if (storedAny) { location.reload(); return; }
         if (status && data.status !== 'ok') {
           status.textContent = 'The AI could not answer just now (' + (data.note || data.status) +

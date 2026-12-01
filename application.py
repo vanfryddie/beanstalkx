@@ -20,7 +20,8 @@ import oidc_auth
 import tickety_client
 import bedrock_client
 import xt_planning
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+import time
 
 application = Flask(__name__)
 # Production is the EB environment behind the ALB: RDS configured, said so
@@ -6145,6 +6146,16 @@ XT_PREDICT_MAX = 48
 # time, answers a site in about the time of one.
 XT_PREDICT_BATCH = 16
 XT_PREDICT_WORKERS = 3
+# What one request may spend, start to finish. The load balancer and nginx
+# both give up on a request at sixty seconds; two rounds of three calls,
+# after a cold replay, ran past it and the page never got its answer
+# (1 Dec). One round a request, inside this budget, and the page asks
+# again for the rest. A round that misses the budget halves the batch the
+# next request sends, down to XT_PREDICT_MIN_BATCH; one that makes it
+# grows it back.
+XT_PREDICT_BUDGET = 45.0
+XT_PREDICT_MIN_BATCH = 4
+_XT_PREDICT_BATCH_NOW = [XT_PREDICT_BATCH]
 
 
 def _xt_ai_context_key(view, scenario="general"):
@@ -6246,6 +6257,7 @@ def xt_standards_predict():
         return jsonify({"status": "denied"}), 403
     if not bedrock_client.enabled():
         return jsonify({"status": "off", "stored": 0, "pending": 0})
+    started = time.monotonic()
     try:
         scenario = request.args.get("scenario") or "general"
         view = build_standards_view(scenario)
@@ -6262,15 +6274,32 @@ def xt_standards_predict():
         if not pending:
             return jsonify({"status": "ok", "stored": 0, "pending": 0})
         cells = {c["id"]: c for c in result["cells"].values()}
-        batches = [pending[i:i + XT_PREDICT_BATCH] for i in range(0, len(pending), XT_PREDICT_BATCH)]
-        batches = batches[:XT_PREDICT_WORKERS * 2]
+        size = _XT_PREDICT_BATCH_NOW[0]
+        batches = [pending[i:i + size] for i in range(0, len(pending), size)][:XT_PREDICT_WORKERS]
 
         def ask(batch):
+            # Only the model is called on these threads. The site is
+            # per-thread, so nothing here touches the database: checking
+            # and storing happen below, on the request's own thread.
             return bedrock_client.ask_json(CLM_LLM_SYSTEM_PREDICT,
                                            {"context": context, "standards": [items[c] for c in batch]},
-                                           max_tokens=8000)
-        with ThreadPoolExecutor(max_workers=XT_PREDICT_WORKERS) as pool:
-            answers = list(pool.map(ask, batches))
+                                           max_tokens=min(8000, 500 * len(batch) + 1000))
+        pool = ThreadPoolExecutor(max_workers=XT_PREDICT_WORKERS)
+        futures = {pool.submit(ask, b): b for b in batches}
+        # At least a fifth of the budget for the model, however long the
+        # replay took: a request that got no time at all would never store.
+        done, late = futures_wait(futures, timeout=max(XT_PREDICT_BUDGET / 5,
+                                                       XT_PREDICT_BUDGET - (time.monotonic() - started)))
+        # Late calls are left to finish on their own and their answers
+        # dropped; waiting for them is what took the request past the
+        # minute. The next request asks for those standards again.
+        pool.shutdown(wait=False, cancel_futures=True)
+        if late:
+            _XT_PREDICT_BATCH_NOW[0] = max(XT_PREDICT_MIN_BATCH, size // 2)
+        elif done:
+            _XT_PREDICT_BATCH_NOW[0] = min(XT_PREDICT_BATCH, size + 2)
+        batches = [futures[f] for f in futures if f in done]
+        answers = [f.result() for f in futures if f in done]
         shared = _clm_numbers(context)
         to_save, statuses, dropped = [], [], 0
         for batch, (answer, status) in zip(batches, answers):
@@ -6295,9 +6324,9 @@ def xt_standards_predict():
             db.save_ai_predictions(key, to_save, bedrock_client.model_id())
         left = len(pending) - len(to_save)
         if not to_save:
-            bad = next((x for x in statuses if x not in ("ok", "cached")), "error")
+            bad = next((x for x in statuses if x not in ("ok", "cached")), "timeout" if late else "error")
             return jsonify({"status": bad, "note": CLM_LLM_UNAVAILABLE.get(bad, "unavailable"),
-                            "stored": 0, "pending": left})
+                            "stored": 0, "pending": left, "retry": bool(late) and size > XT_PREDICT_MIN_BATCH})
         return jsonify({"status": "ok", "stored": len(to_save), "pending": left, "dropped": dropped})
     except Exception:
         application.logger.exception("Standards prediction failed")
@@ -8582,8 +8611,8 @@ def fclm_rename_save():
     """Rename LDIS process names to the labour tool's SQL job names — every
     choice on the list saved at once. A name is renamed everywhere LDIS
     stores one (standards, internal targets, ambassador processes,
-    policies, scenarios, feedback, stored volume), and the FCLM history is
-    attributed again so trained status follows."""
+    policies, scenarios, feedback, stored volume), and trained status is
+    rebuilt so it follows."""
     login_id = _require_login()
     if not login_id:
         return redirect(url_for("login"))
@@ -8602,7 +8631,12 @@ def fclm_rename_save():
         renames[old] = new
     if renames:
         where = db.rename_processes(renames, login_id)
-        db.reapply_fclm_streams(login_id)
+        # The rename writes the new name into the stored days and weeks and
+        # into every mapping attribution reads, so attributing six months of
+        # FCLM history again gave the same rows back, and took the request
+        # past the load balancer's minute (1 Dec). Trained status is keyed
+        # by process, so that alone is rebuilt.
+        db.rebuild_hours_from_fclm(taken_by=login_id, force=True)
         _XT_PREP_CACHE.clear()
         flash(f"Renamed to the SQL's names: " + "; ".join(f"{o} → {n}" for o, n in list(renames.items())[:8])
               + ("…" if len(renames) > 8 else "") + f" (in {', '.join(sorted(where)) or 'nothing stored'}).", "success")

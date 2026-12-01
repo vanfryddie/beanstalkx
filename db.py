@@ -11365,23 +11365,35 @@ def get_fclm_streams_raw():
     return rows
 
 
-def _rename_rows(conn, table, key_cols, value_cols, old, new):
+def _rename_rows(conn, table, key_cols, value_cols, old, new, nullable=()):
     """Rename `process` from old to new in a table whose key includes it,
-    adding into a row that already has the new name instead of clashing."""
-    rows = [dict(r) for r in conn.execute(f"SELECT * FROM {table} WHERE process = ?", (old,)).fetchall()]
-    for r in rows:
-        where = " AND ".join(f"{c} = ?" for c in key_cols)
-        params = [r[c] for c in key_cols]
-        clash = conn.execute(f"SELECT * FROM {table} WHERE process = ? AND {where}", [new] + params).fetchone()
-        if clash:
-            sets = ", ".join(f"{c} = COALESCE({c}, 0) + ?" for c in value_cols)
-            if sets:
-                conn.execute(f"UPDATE {table} SET {sets} WHERE process = ? AND {where}",
-                             [r[c] or 0 for c in value_cols] + [new] + params)
-            conn.execute(f"DELETE FROM {table} WHERE process = ? AND {where}", [old] + params)
-        else:
-            conn.execute(f"UPDATE {table} SET process = ? WHERE process = ? AND {where}", [new, old] + params)
-    return len(rows)
+    adding into a row that already has the new name instead of clashing.
+
+    Three statements whatever the size: add the old rows' values into the
+    new-named rows they clash with, drop those old rows, rename the rest.
+    It went row by row, two round trips a row, and renaming Pick over a
+    season of associate days on RDS ran past the load balancer's minute
+    (1 Dec): the save was cut off half done. A key column that is empty
+    matches an empty one, so such rows are renamed too; row by row, an
+    empty key matched nothing and the row kept its old name. Only the
+    `nullable` columns are matched that way: an OR on every column kept
+    Postgres off the key's index, and the statements took five seconds
+    on a season of rows."""
+    same = " AND ".join(f"(o.{c} = {table}.{c} OR (o.{c} IS NULL AND {table}.{c} IS NULL))" if c in nullable
+                        else f"o.{c} = {table}.{c}" for c in key_cols)
+    count = conn.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE process = ?", (old,)).fetchone()["n"]
+    if not count:
+        return 0
+    if value_cols:
+        sets = ", ".join(f"{c} = COALESCE({c}, 0) + COALESCE((SELECT o.{c} FROM {table} o WHERE o.process = ? "
+                         f"AND {same}), 0)" for c in value_cols)
+        conn.execute(f"UPDATE {table} SET {sets} WHERE process = ? AND EXISTS "
+                     f"(SELECT 1 FROM {table} o WHERE o.process = ? AND {same})",
+                     [old] * len(value_cols) + [new, old])
+    conn.execute(f"DELETE FROM {table} WHERE process = ? AND EXISTS "
+                 f"(SELECT 1 FROM {table} o WHERE o.process = ? AND {same})", (old, new))
+    conn.execute(f"UPDATE {table} SET process = ? WHERE process = ?", (new, old))
+    return count
 
 
 def rename_processes(renames, updated_by):
@@ -11418,7 +11430,8 @@ def rename_processes(renames, updated_by):
         # lower-cased: matched in either case, written lower-case.
         for spelt in {old, old.lower()}:
             done["scenarios"] += _rename_rows(conn, "xt_scenario_lines", ["scenario_id", "shift"], [], spelt, new.lower())
-        done["volume"] += _rename_rows(conn, "process_volume", ["fc", "work_date", "shift"], ["units", "hours"], old, new)
+        done["volume"] += _rename_rows(conn, "process_volume", ["fc", "work_date", "shift"], ["units", "hours"], old, new,
+                                       nullable=("fc",))
         done["associate days"] += _rename_rows(conn, "associate_day", ["work_date", "shift", "employee_login"],
                                                ["units", "hours"], old, new)
         done["associate weeks"] += _rename_rows(conn, "associate_week", ["week_start", "employee_login"],
@@ -12064,6 +12077,27 @@ def _fclm_attribution_context():
             "homes": {k.lower(): v for k, v in xt_process_home_departments().items() if k}}
 
 
+def _insert_rows(conn, table, columns, rows, suffix=""):
+    """Many rows, a few hundred to an INSERT, through the ordinary
+    execute — so the Postgres wrapper's placeholder translation applies
+    as it does everywhere, and nothing about the pooled connection
+    changes. A day of FCLM was two thousand single-row INSERTs, one round
+    trip each; saving the stream map re-derives every stored day, and on
+    RDS that ran far past the load balancer's minute. 900 placeholders a
+    statement stays under the oldest SQLite limit. `suffix` is an ON
+    CONFLICT clause, which both engines apply row by row within one
+    statement. On a table in _TABLES_WITH_ID_PK the wrapper adds
+    RETURNING id and keeps the first; a caller here never reads it."""
+    if not rows:
+        return
+    per = max(1, 900 // len(columns))
+    head = f"INSERT INTO {table} ({', '.join(columns)}) VALUES "
+    one = "(" + ",".join("?" * len(columns)) + ")"
+    for i in range(0, len(rows), per):
+        chunk = rows[i:i + per]
+        conn.execute(head + ",".join([one] * len(chunk)) + suffix, [v for row in chunk for v in row])
+
+
 def _derive_fclm_day(day, taken_by=None, ctx=None):
     """Associate day and process day for one date, from the stored FCLM
     stream rows and the current stream map. Run when the day is read, and
@@ -12116,26 +12150,23 @@ def _derive_fclm_day(day, taken_by=None, ctx=None):
     conn = get_db()
     now = _now()
     conn.execute("DELETE FROM associate_day WHERE work_date = ?", (day,))
-    for (shift, login, process), (function, units, hours) in work.items():
-        conn.execute(
-            "INSERT INTO associate_day (work_date, shift, employee_login, process, fclm_function, units, hours, "
-            "source, uploaded_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (day, shift, login, process, function, round(units, 2), round(hours, 2), "fclm", now))
+    _insert_rows(conn, "associate_day", ["work_date", "shift", "employee_login", "process", "fclm_function", "units",
+                                         "hours", "source", "uploaded_at"],
+                 [(day, shift, login, process, function, round(units, 2), round(hours, 2), "fclm", now)
+                  for (shift, login, process), (function, units, hours) in work.items()])
     site = get_current_site()
     conn.execute("DELETE FROM process_volume WHERE work_date = ? AND source = ?", (day, "fclm"))
-    for (shift, process), (units, hours) in by_process.items():
-        rate = plans.get(process)
-        conn.execute(
-            """INSERT INTO process_volume (fc, work_date, shift, process, units, hours, plan_rate, plan_hours,
-                                           plan_units, department, source, uploaded_by, uploaded_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT (fc, work_date, shift, process) DO UPDATE SET
+    _insert_rows(conn, "process_volume", ["fc", "work_date", "shift", "process", "units", "hours", "plan_rate",
+                                          "plan_hours", "plan_units", "department", "source", "uploaded_by",
+                                          "uploaded_at"],
+                 [(site, day, shift, process, round(units), round(hours, 2), plans.get(process),
+                   round(units / plans[process], 2) if plans.get(process) and units else None, None,
+                   homes.get(process.lower()), "fclm", taken_by, now)
+                  for (shift, process), (units, hours) in by_process.items()],
+                 suffix=""" ON CONFLICT (fc, work_date, shift, process) DO UPDATE SET
                  units=excluded.units, hours=excluded.hours, plan_rate=excluded.plan_rate,
                  plan_hours=excluded.plan_hours, department=excluded.department, source=excluded.source,
-                 uploaded_by=excluded.uploaded_by, uploaded_at=excluded.uploaded_at""",
-            (site, day, shift, process, round(units), round(hours, 2), rate,
-             round(units / rate, 2) if rate and units else None, None,
-             homes.get(process.lower()), "fclm", taken_by, now))
+                 uploaded_by=excluded.uploaded_by, uploaded_at=excluded.uploaded_at""")
     conn.commit()
     conn.close()
     return {"stored": len(work), "unmapped_functions": sorted(unmapped)[:30], "no_plan_rate": sorted(no_plan)[:30],
@@ -12698,9 +12729,10 @@ def _derive_fclm_week(week_start, ctx=None):
         totals[(r["employee_login"], process)][1] += r["hours"] or 0.0
     now = _now()
     conn.execute("DELETE FROM associate_week WHERE week_start = ?", (week_start,))
-    for (login, process), (units, hours) in totals.items():
-        conn.execute("INSERT INTO associate_week (week_start, employee_login, process, units, hours, source, uploaded_at) "
-                     "VALUES (?,?,?,?,?,?,?)", (week_start, login, process, round(units, 2), round(hours, 2), "fclm", now))
+    _insert_rows(conn, "associate_week", ["week_start", "employee_login", "process", "units", "hours", "source",
+                                          "uploaded_at"],
+                 [(week_start, login, process, round(units, 2), round(hours, 2), "fclm", now)
+                  for (login, process), (units, hours) in totals.items()])
     conn.commit()
     conn.close()
     return {"stored": len(totals), "people": len({k[0] for k in totals})}

@@ -871,6 +871,39 @@ check("nothing is asked again while the evidence has not changed", again["stored
 link = __import__("re").findall(r'href="(/ld-management/cross-training/model/standard\?[^"]+)"', html)
 page = pc.get(link[0].replace("&amp;", "&")).get_data(as_text=True) if link else ""
 check("the evidence page leads with the AI's recommendation too", "AI recommends" in page or "AI's pick was refused" in page)
+# The load balancer cuts a request at sixty seconds. Two rounds of calls
+# after a cold replay ran past it in production (1 Dec), so a request now
+# sends one round and returns inside its budget, dropping what is late;
+# the next one sends smaller batches.
+import time as _time
+clear_predictions()
+budget, batch_now = application.XT_PREDICT_BUDGET, application._XT_PREDICT_BATCH_NOW[0]
+
+
+def slow_stub(body):
+    _time.sleep(3)
+    return predict_stub(body)
+
+
+bedrock_client.set_transport(slow_stub)
+application.XT_PREDICT_BUDGET = 1.0
+application._XT_PREDICT_BATCH_NOW[0] = 16
+pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True)      # warm the replay
+t0 = _time.monotonic()
+slow = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
+took = _time.monotonic() - t0
+check("a model slower than the budget does not hold the request past it",
+      took < 2.5 and slow["stored"] == 0 and slow["status"] == "timeout" and slow["pending"] > 0, (round(took, 2), slow))
+check("and the page is told to try again, with half the batch",
+      slow.get("retry") is True and application._XT_PREDICT_BATCH_NOW[0] == 8, (slow, application._XT_PREDICT_BATCH_NOW))
+html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
+check("and the page retries on 'retry' rather than giving up", "data.retry && retries < 3" in html)
+bedrock_client.set_transport(predict_stub)
+application.XT_PREDICT_BUDGET = budget
+quick = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
+check("a round that makes it stores its answers and grows the batch back",
+      quick["stored"] == 24 and application._XT_PREDICT_BATCH_NOW[0] == 10, (quick, application._XT_PREDICT_BATCH_NOW))
+application._XT_PREDICT_BATCH_NOW[0] = batch_now
 clear_predictions()
 bedrock_client.set_transport(lambda body: (_ for _ in ()).throw(RuntimeError("down")))
 data = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()

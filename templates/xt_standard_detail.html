@@ -208,12 +208,13 @@
 (function () {
   // Same as the standards page: fetch what the AI still owes, then reload.
   var url = {{ url_for('xt_standards_predict', scenario=scenario, weeks=v.weeks, basis=v.basis, sample='1' if v.sample else '') | tojson }};
-  var stored = false;
+  var stored = false, retries = 0;
   function step() {
     fetch(url, {credentials: 'same-origin'}).then(function (r) { return r.ok ? r.json() : {}; })
       .catch(function () { return {}; })
       .then(function (d) {
         if (d.stored) { stored = true; if (d.pending) { return step(); } }
+        if (!d.stored && d.retry && retries < 3) { retries += 1; return step(); }
         if (stored) { location.reload(); }
       });
   }
