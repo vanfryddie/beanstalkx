@@ -5048,7 +5048,9 @@ html[data-theme="dark"], :root:not([data-theme="light"]) {
    Neutral, like hold, because it is not a measurement above or below a line. */
 .xs-fix_rate { box-shadow: inset 0 0 0 1px var(--text-lo); }
 .xs-fix_rate .xs-cell-line, strong.xs-fix_rate { color: inherit; font-weight: 600; }
-strong.xs-hold, strong.xs-home_only, strong.xs-fix_rate { box-shadow: none; }
+.xs-conflict { box-shadow: inset 0 0 0 1px var(--text-lo); }
+.xs-conflict .xs-cell-line, strong.xs-conflict { color: inherit; font-weight: 600; }
+strong.xs-hold, strong.xs-home_only, strong.xs-fix_rate, strong.xs-conflict { box-shadow: none; }
 .xs-cell-ai:empty { display: none; }
 .xs-ai { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--text-lo); }
 .xs-ai.is-differ { color: var(--viz-series-1); font-weight: 600; }

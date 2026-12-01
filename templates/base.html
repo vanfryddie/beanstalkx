@@ -157,6 +157,9 @@
     </div>
     {% endif %}
 
+    {% if security_warnings %}
+      <div class="flash-stack">{% for w in security_warnings %}<div class="flash flash-warning">Security: {{ w }}</div>{% endfor %}</div>
+    {% endif %}
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% if messages %}
         <div class="flash-stack">

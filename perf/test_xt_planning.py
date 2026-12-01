@@ -172,7 +172,8 @@ check("veterans at 100 an hour are 111% of a 90 plan", pack["vet"]["rate"] == 10
       pack["vet"])
 check("cross-trainees at 80 are 89%", pack["xt"]["rate"] == 80 and pack["xt"]["pct"] == 88.9, pack["xt"])
 check("and they came from Pick: 2 people, 200 hours",
-      pack["by_dept"] == [{"department": "Pick", "hours": 200.0, "people": 2, "rate": 80.0, "pct": 88.9}], pack["by_dept"])
+      pack["by_dept"] == [{"department": "Pick", "hours": 200.0, "people": 2, "rate": 80.0, "pct": 88.9,
+                           "plan_cover": 1.0}], pack["by_dept"])
 early = mix["overview"][0]
 pickwork = next(r for r in mix["detail"] if r["process"] == "PickWork")
 check("the shift total weighs each process by its own plan",
@@ -482,8 +483,8 @@ check("sample data renders the grid", r.status_code == 200 and "Standards by shi
 check("with the summary line and the reasons panel", "standards</span>" in html and " proposed" in html
       and "Why change these standards?" in html)
 check("and says plainly that it is sample data", "made-up site" in html)
-check("every verdict class is one of the nine", all(v in ("keep", "increase", "decrease", "switch", "hire", "no_data",
-                                                           "hold", "home_only", "fix_rate")
+check("every verdict class is one of the ten", all(v in ("keep", "increase", "decrease", "switch", "hire", "no_data",
+                                                          "hold", "home_only", "fix_rate", "conflict")
       for v in __import__("re").findall(r'class="xs-cell xs-(\w+)"', html)))
 check("without a model the page says the AI is off and shows the replay's reasons", "The AI is off" in html
       and "The replay (AI off)" in html and "replayed shifts missed plan" in html)
@@ -555,6 +556,21 @@ ahead = X.evaluate(sprep, paths, {}, scenario=X.forecast_scenario(sprep))
 same = sum(1 for k, cell in hist["cells"].items() if ahead["cells"][k]["verdict"] == cell["verdict"])
 check("when the forecast says the weeks ahead look like the past, it reaches the past's verdicts (85%+)",
       same >= 0.85 * len(hist["cells"]), (same, len(hist["cells"])))
+# A scenario plays each future day against several past same weekdays,
+# all with the same date. Shared spare once keyed them by the date alone,
+# so a standard competed with its own replays: shared coverage on a
+# scenario fell to a few percent and turned sound standards to conflict.
+self_contended, tried = [], 0
+for ahead_cell in ahead["cells"].values():
+    if not ahead_cell.get("weights") or ahead_cell["verdict"] == "no_data" or not ahead_cell.get("target"):
+        continue
+    one = dict(ahead_cell); one.pop("contention", None); one.pop("shared_coverage", None)
+    X._shared_contention(sprep, [one], {})
+    tried += 1
+    if one.get("contention"):
+        self_contended.append(ahead_cell["id"])
+check("a standard on its own in a scenario is never contended with its own replays",
+      tried >= 5 and not self_contended, (tried, self_contended[:5]))
 up = X.evaluate(sprep, paths, {}, scenario=dict(X.forecast_scenario(sprep), multiplier=1.3))
 check("and more volume moves verdicts towards more people, never fewer",
       sum(1 for x in up["cells"].values() if x["verdict"] in ("increase", "hire", "switch")) >
@@ -1048,6 +1064,10 @@ check("when a manager says ShipWork comes first, Pack gets nothing on those shif
       pack["shared_coverage"] == 0.0 and pack["coverage"] == 1.0
       and any("shared out, the current target covers 0% instead of 100%" in x for x in pack["evidence"]),
       pack.get("shared_coverage"))
+check("and that is the verdict, not 'keep': covered on its own, not once the people are shared",
+      pack["verdict"] == "conflict" and any("under the 95% bar" in x for x in pack["evidence"])
+      and application._xt_cell_text(pack, 0.95)[1].endswith("donors shared: set priority"), pack["verdict"])
+check("shared out evenly where it still covers, it stays 'keep'", contended()[("Pack", "early")]["verdict"] == "keep")
 prep = X.Prepared({"roster": [], "hours": [{"employee_login": "a", "fclm_mapped": "Pick", "merged_function": "Pack",
                                             "trained_status": "Trained", "shift": "early"}],
                    "calendar": [], "process_day": [], "associate_day": [], "owner_overrides": {"Pack": "PackDept"}},
@@ -1059,6 +1079,25 @@ pk = next(r for r in rt["rows"] if r["key"] == "pack")
 check("rate insights: Pack veterans 100 an hour on 500 hours, cross-trainees 80 on 200, 20% lower",
       pk["vet"] == {"rate": 100.0, "hours": 500.0} and pk["xt"] == {"rate": 80.0, "hours": 200.0}
       and pk["xt_vs_vet"] == -20 and pk["by_department"][0]["department"] == "Pick", pk)
+
+# Review findings, 1 Dec.
+unplanned = world()
+for (d, sh, p), rows in list(unplanned.work.items()):
+    if p == "pickwork":
+        for k in list(unplanned.pday):
+            if k[2] == "pickwork":
+                unplanned.pday[k] = dict(unplanned.pday[k], plan_rate=None)
+unplanned.__dict__.pop("_usual_plan", None)
+mixed = X.labour_mix(unplanned, HISTORY[0], HISTORY[-1])
+planned_only = X.labour_mix(world(pick_n=0, pick_need=0, xt_on_pack=2), HISTORY[0], HISTORY[-1])
+check("work with no plan does not inflate '% of plan', and says how much of the work it rests on",
+      mixed["overview"][0]["vet"]["pct"] <= 130 and (mixed["overview"][0]["vet"]["plan_cover"] or 1) <= 1,
+      mixed["overview"][0])
+cal = world()
+last = max(d for (_c, d) in cal.scheduled)
+after = (date.fromisoformat(last) + timedelta(days=1)).isoformat()
+check("a date past the loaded schedule is unknown, not a day off",
+      cal.is_scheduled("vet0", last) is True and cal.is_scheduled("vet0", after) is None)
 
 import subprocess
 code = ("import json, hashlib, xt_planning as X; from datetime import date; "

@@ -22,6 +22,10 @@
     <div class="login-card">
       <h2>Welcome back</h2>
       <p class="helper">Sign in to open your role-specific workspace.</p>
+      {% if not manual_login_allowed %}
+      <p class="helper">Sign in through the company link to this console: it takes who you are from Federate.
+        If you reached this page directly, go back to the link you were given.</p>
+      {% else %}
       <form method="POST">
         <div class="field">
           <label for="login_id">Your login</label>
@@ -38,6 +42,7 @@
         </div>
         <button class="btn btn-gold" type="submit">Continue</button>
       </form>
+      {% endif %}
       <p class="login-security">Protected internal operations workspace</p>
     </div>
   </div>

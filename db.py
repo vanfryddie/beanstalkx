@@ -11146,7 +11146,10 @@ def rename_processes(renames, updated_by):
             else:
                 conn.execute("UPDATE xt_training_costs SET process = ? WHERE process = ?", (new, old))
             done["training costs"] += 1
-        done["scenarios"] += _rename_rows(conn, "xt_scenario_lines", ["scenario_id", "shift"], [], old, new)
+        # Scenario lines are keyed by the process key the evaluation reads,
+        # lower-cased: matched in either case, written lower-case.
+        for spelt in {old, old.lower()}:
+            done["scenarios"] += _rename_rows(conn, "xt_scenario_lines", ["scenario_id", "shift"], [], spelt, new.lower())
         done["volume"] += _rename_rows(conn, "process_volume", ["fc", "work_date", "shift"], ["units", "hours"], old, new)
         done["associate days"] += _rename_rows(conn, "associate_day", ["work_date", "shift", "employee_login"],
                                                ["units", "hours"], old, new)
@@ -11218,10 +11221,10 @@ def adopt_sql_process_names(updated_by="system"):
     conn.commit()
     conn.close()
     streams = get_fclm_streams_raw()
-    jobs = {r["job"] for r in streams}
+    jobs = {r["job"].lower() for r in streams}
     renames = {}
     for name in process_names_in_use():
-        if name in jobs:
+        if name.lower() in jobs:
             continue
         job, _candidates = suggest_sql_job(name, streams)
         if job:
@@ -11236,9 +11239,11 @@ def sql_rename_status():
     jobs it could be, and what was renamed already."""
     streams = get_fclm_streams_raw()
     jobs = {r["job"] for r in streams}
+    lower = {j.lower() for j in jobs}
     pending = []
     for name, where in sorted(process_names_in_use().items(), key=lambda x: x[0].lower()):
-        if name in jobs:
+        # Scenario lines keep the evaluation's lower-case key: the same name.
+        if name.lower() in lower:
             continue
         job, candidates = suggest_sql_job(name, streams)
         pending.append({"name": name, "where": where, "suggestion": job, "candidates": candidates})
@@ -11293,10 +11298,11 @@ def reapply_fclm_streams(updated_by=None):
     weeks = [r["period"] for r in conn.execute(
         "SELECT DISTINCT period FROM fclm_stream_rows WHERE span = 'week' ORDER BY period").fetchall()]
     conn.close()
+    ctx = _fclm_attribution_context()
     for d in days:
-        _derive_fclm_day(d, updated_by)
+        _derive_fclm_day(d, updated_by, ctx)
     for w in weeks:
-        _derive_fclm_week(w)
+        _derive_fclm_week(w, ctx)
     hours = rebuild_hours_from_fclm(taken_by=updated_by, force=True) if (days or weeks) else {"status": "nothing"}
     return {"days": len(days), "weeks": len(weeks), "hours": hours.get("status")}
 
@@ -11673,6 +11679,11 @@ def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=
         conn = get_db()
         detail = {"span": span, "failed": [str(f)[:60] for f in (failed or [])][:50], "timing": timing or {},
                   "skipped": list(skipped or [])[:60]}
+        before = conn.execute("SELECT status FROM fclm_sync_log WHERE sync_date = ? AND kind = 'day'", (day,)).fetchone()
+        if before and before["status"] == "complete":
+            # Nothing back over a day already whole: a glitch, not news.
+            conn.close()
+            return {"date": day, "status": "complete", "rows": 0, "kept_from_earlier_read": "all", **detail}
         _fclm_log(conn, day, "day", "empty", 0, detail, taken_by)
         conn.commit()
         conn.close()
@@ -11703,23 +11714,36 @@ def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=
     # process path and function — so a change to which streams make up
     # which process (fclm_streams) can be applied to the history already
     # read, without reading FCLM again.
+    # A read where some process paths failed is published only for the
+    # paths it did read: the stored rows of a failed path stay, so a retry
+    # cannot shrink a day that an earlier read had whole (it once did — a
+    # complete day of two processes became one). The planned rates stay
+    # too if the Process Path Rollup itself failed.
+    failed = [str(f)[:60] for f in (failed or [])][:50]
     conn = get_db()
-    conn.execute("DELETE FROM fclm_stream_rows WHERE span = 'day' AND period = ?", (day,))
+    previous = conn.execute("SELECT status FROM fclm_sync_log WHERE sync_date = ? AND kind = 'day'", (day,)).fetchone()
+    _replace_read_paths(conn, "day", day, failed, skipped, raw)
     for (shift, login, pid, fid, _f), (function, units, hours) in raw.items():
         conn.execute("INSERT INTO fclm_stream_rows (span, period, shift, employee_login, process_id, function_id, "
                      "function_name, units, hours) VALUES ('day',?,?,?,?,?,?,?,?)",
                      (day, shift, login, pid, fid or function.lower()[:60], function[:120], round(units, 2),
                       round(hours, 4)))
-    conn.execute("DELETE FROM fclm_ppr_raw WHERE work_date = ?", (day,))
-    conn.execute("INSERT INTO fclm_ppr_raw (work_date, items) VALUES (?,?)",
-                 (day, json.dumps([i for i in (ppr or []) if isinstance(i, dict)])))
+    if "ppr" not in failed or not conn.execute("SELECT 1 FROM fclm_ppr_raw WHERE work_date = ?", (day,)).fetchone():
+        conn.execute("DELETE FROM fclm_ppr_raw WHERE work_date = ?", (day,))
+        conn.execute("INSERT INTO fclm_ppr_raw (work_date, items) VALUES (?,?)",
+                     (day, json.dumps([i for i in (ppr or []) if isinstance(i, dict)])))
     conn.commit()
     conn.close()
     derived = _derive_fclm_day(day, taken_by)
-    failed = [str(f)[:60] for f in (failed or [])][:50]
     detail = {"failed": failed, "unresolved_ids": len(unresolved), "no_shift": len(no_shift),
               "timing": timing or {}, "skipped": list(skipped or [])[:60], "span": span, **derived}
-    status = "complete" if not failed and rows else ("partial" if rows else "empty")
+    if failed and previous and previous["status"] == "complete":
+        # Read again over a day already whole: what failed this time is
+        # still there from before, so the day is still whole.
+        status = "complete"
+        detail["kept_from_earlier_read"] = failed
+    else:
+        status = "complete" if not failed and rows else ("partial" if rows else "empty")
     conn = get_db()
     _fclm_log(conn, day, "day", status, derived["stored"], detail, taken_by)
     conn.commit()
@@ -11742,14 +11766,42 @@ def _fclm_process_for(pid, fid, function, streams, canonical, mapping):
     return function or "unknown", None
 
 
-def _derive_fclm_day(day, taken_by=None):
+def _replace_read_paths(conn, span, period, failed, skipped, raw, key_at=2):
+    """Clear the stored stream rows a new read replaces. A read with
+    nothing failed replaces the whole period. One where something failed
+    replaces only what it read: the paths it fetched (every path in the
+    plan but the failed ones), the idle ones it skipped, and any path its
+    rows name. A failed path's stored rows — or a path it cannot name —
+    stay as they were."""
+    if not failed:
+        conn.execute("DELETE FROM fclm_stream_rows WHERE span = ? AND period = ?", (span, period))
+        return
+    plan = {p["key"]: str(p["process_id"]).lstrip("0") for p in fclm_read_processes()}
+    read = {pid for key, pid in plan.items() if key not in failed}
+    read |= {plan[k] for k in (skipped or []) if k in plan}
+    read |= {k[key_at] for k in raw if k[key_at]}
+    read -= {plan[k] for k in failed if k in plan}
+    if read:
+        marks = ",".join("?" * len(read))
+        conn.execute(f"DELETE FROM fclm_stream_rows WHERE span = ? AND period = ? AND process_id IN ({marks})",
+                     [span, period] + sorted(read))
+
+
+def _fclm_attribution_context():
+    """What attributing a day needs, read once: the stream map, the older
+    name mappings, the PPR overrides and the processes' home departments.
+    Re-applying the map to six months of days read these per day."""
+    return {"streams": fclm_stream_map(), "canonical": _fclm_process_names(),
+            "mapping": get_function_process_map(), "manual": get_fclm_ppr_map(),
+            "homes": {k.lower(): v for k, v in xt_process_home_departments().items() if k}}
+
+
+def _derive_fclm_day(day, taken_by=None, ctx=None):
     """Associate day and process day for one date, from the stored FCLM
     stream rows and the current stream map. Run when the day is read, and
     again for every stored day when the map changes."""
-    streams = fclm_stream_map()
-    canonical = _fclm_process_names()
-    mapping = get_function_process_map()
-    homes = {k.lower(): v for k, v in xt_process_home_departments().items() if k}
+    ctx = ctx or _fclm_attribution_context()
+    streams, canonical, mapping, homes = ctx["streams"], ctx["canonical"], ctx["mapping"], ctx["homes"]
     conn = get_db()
     raw = conn.execute("SELECT * FROM fclm_stream_rows WHERE span = 'day' AND period = ?", (day,)).fetchall()
     ppr_row = conn.execute("SELECT items FROM fclm_ppr_raw WHERE work_date = ?", (day,)).fetchone()
@@ -11776,7 +11828,7 @@ def _derive_fclm_day(day, taken_by=None):
 
     for item in ppr:
         item["process_ids"] = [str(x).lstrip("0") for x in item.get("process_ids") or []]
-    manual = get_fclm_ppr_map()
+    manual = ctx["manual"]
     manual_items = defaultdict(list)
     for item in ppr:
         target = manual.get((item.get("id") or "").lower()) or manual.get((item.get("name") or "").lower())
@@ -11984,6 +12036,28 @@ HOURS_WINDOWS = (60, 90, 180)
 PROFICIENCY_HOURS = 20.0
 
 
+PROFICIENCY_RANK = {"Lapsed": 0, "Refresh": 1, "Practice": 2, "Proficient": 3}
+# The history a status rests on: to say someone is no longer Practice, the
+# whole 90 days must have been read, or their 20 hours may be in the days
+# not read yet.
+PROFICIENCY_WINDOW = {"Proficient": 60, "Practice": 90, "Refresh": 180}
+
+
+def _held_status(previous, derived, covered):
+    """The status to store: the derived one, unless it is lower than the
+    status before and the history needed to lower it is not all read —
+    then the status before, held. Returns (status, held)."""
+    if not previous or not previous.get("status"):
+        return derived, 0
+    before = previous["status"]
+    if PROFICIENCY_RANK.get(derived, 0) >= PROFICIENCY_RANK.get(before, 0):
+        return derived, 0
+    window = PROFICIENCY_WINDOW.get(before)
+    if window and covered.get(window, 0) < window - 3:
+        return before, 1
+    return derived, 0
+
+
 def fclm_proficiency(h60, h90, h180):
     if (h60 or 0) >= PROFICIENCY_HOURS:
         return "Proficient"
@@ -12064,7 +12138,17 @@ def derive_hours_on_function(today=None):
     asof = today - timedelta(days=1)
     since = (asof - timedelta(days=HOURS_WINDOWS[-1] - 1)).isoformat()
     areas = get_area_departments()
+    # How much of each window the stored history covers, and the statuses
+    # as they stand: a downgrade the history cannot prove yet is held.
+    covered = {w: fclm_history_coverage(w, today) for w in HOURS_WINDOWS}
     conn = get_db()
+    previous = {}
+    for r in conn.execute("SELECT employee_login, merged_function, proficiency_status, fclm_mapped, last_date_on_process "
+                          "FROM xt_hours WHERE merged_function IS NOT NULL").fetchall():
+        previous[(r["employee_login"], r["merged_function"].lower())] = {
+            "status": r["proficiency_status"], "process": r["merged_function"], "dept": r["fclm_mapped"],
+            "last": r["last_date_on_process"]}
+    held = 0
     roster = {r["employee_login"]: dict(r) for r in conn.execute("SELECT * FROM employee_roster").fetchall()}
     work = [dict(r) for r in conn.execute(
         "SELECT employee_login, process, work_date, SUM(hours) AS hours FROM associate_day "
@@ -12113,6 +12197,8 @@ def derive_hours_on_function(today=None):
         if not dept:
             no_area.add(person.get("management_area_id") or "none")
         proficiency = fclm_proficiency(t[60], t[90], t[180])
+        proficiency, was_held = _held_status(previous.get((login, process.lower())), proficiency, covered)
+        held += was_held
         rows.append({
             "fc": get_current_site(), "fclm mapped": dept or "", "employee id": person.get("employee_id") or "",
             "employee login": login, "user name": person.get("full_name") or "",
@@ -12123,7 +12209,28 @@ def derive_hours_on_function(today=None):
             "shift": person.get("shift_pattern") or "", "last date on process": t["last"] or "",
             "Total_Hours_60": round(t[60], 2), "Total_Hours_90": round(t[90], 2), "Total_Hours_180": round(t[180], 2),
         })
-    return rows, {"rows": len(rows), "people": len({r["employee login"] for r in rows}),
+    # Someone with a status before and no FCLM hours yet at all: the same
+    # unproven downgrade, to nothing. Held while the history is short.
+    seen = {(r["employee login"], r["Merged Functions"].lower()) for r in rows}
+    for (login, process_key), prev in previous.items():
+        if (login, process_key) in seen or login not in roster:
+            continue
+        status, was_held = _held_status(prev, "Lapsed", covered)
+        if not was_held:
+            continue
+        held += 1
+        person = roster[login]
+        rows.append({
+            "fc": get_current_site(), "fclm mapped": prev.get("dept") or "", "employee id": person.get("employee_id") or "",
+            "employee login": login, "user name": person.get("full_name") or "",
+            "supervisor login": managers.get(_name_key(person.get("manager_name"))) or "",
+            "Proficiency Status": status, "Merged Functions": prev["process"], "job title": person.get("job_title") or "",
+            "active status": "1", "Trained Status": fclm_trained(status),
+            "fclm area": person.get("management_area_id") or "", "shift": person.get("shift_pattern") or "",
+            "last date on process": prev.get("last") or "", "Total_Hours_60": 0, "Total_Hours_90": 0, "Total_Hours_180": 0,
+        })
+    return rows, {"rows": len(rows), "people": len({r["employee login"] for r in rows}), "held": held,
+                  "coverage": {str(k): v for k, v in covered.items()},
                   "areas_without_department": sorted(no_area), "not_on_roster": len(not_on_roster),
                   "asof": asof.isoformat()}
 
@@ -12277,8 +12384,19 @@ def record_fclm_week(requested_start, rows, spans, failed, timing=None, skipped=
         cell[0] = function
         cell[1] += _as_number(row.get("units")) or 0.0
         cell[2] += hours
+    failed = [str(f)[:60] for f in (failed or [])][:50]
+    if not raw:
+        # Nothing came back for the week: not a week with nobody in it.
+        # What was stored stays, and the week is read again.
+        conn = get_db()
+        detail = {"failed": failed, "unresolved_ids": len(unresolved), "week_start": actual,
+                  "timing": timing or {}, "skipped": list(skipped or [])[:60]}
+        _fclm_log(conn, requested_start, "week", "empty", 0, detail, taken_by)
+        conn.commit()
+        conn.close()
+        return {"week_start": requested_start, "status": "empty", "rows": 0, **detail}
     conn = get_db()
-    conn.execute("DELETE FROM fclm_stream_rows WHERE span = 'week' AND period = ?", (actual,))
+    _replace_read_paths(conn, "week", actual, failed, skipped, raw, key_at=1)
     for (login, pid, fid), (function, units, hours) in raw.items():
         conn.execute("INSERT INTO fclm_stream_rows (span, period, shift, employee_login, process_id, function_id, "
                      "function_name, units, hours) VALUES ('week',?,'',?,?,?,?,?,?)",
@@ -12286,7 +12404,6 @@ def record_fclm_week(requested_start, rows, spans, failed, timing=None, skipped=
     conn.commit()
     conn.close()
     stored = _derive_fclm_week(actual)
-    failed = [str(f)[:60] for f in (failed or [])][:50]
     status = "complete" if not failed else "partial"
     detail = {"failed": failed, "unresolved_ids": len(unresolved), "people": stored["people"],
               "week_start": actual, "timing": timing or {}, "skipped": list(skipped or [])[:60]}
@@ -12297,13 +12414,12 @@ def record_fclm_week(requested_start, rows, spans, failed, timing=None, skipped=
     return {"week_start": requested_start, "status": status, "rows": stored["stored"], **detail}
 
 
-def _derive_fclm_week(week_start):
+def _derive_fclm_week(week_start, ctx=None):
     """Associate week for one week, from its stored stream rows and the
     current stream map — like _derive_fclm_day, without process volume
     (a week only feeds the 180-day trained status)."""
-    streams = fclm_stream_map()
-    canonical = _fclm_process_names()
-    mapping = get_function_process_map()
+    ctx = ctx or _fclm_attribution_context()
+    streams, canonical, mapping = ctx["streams"], ctx["canonical"], ctx["mapping"]
     conn = get_db()
     raw = conn.execute("SELECT * FROM fclm_stream_rows WHERE span = 'week' AND period = ?", (week_start,)).fetchall()
     totals = defaultdict(lambda: [0.0, 0.0])

@@ -384,3 +384,19 @@ carries on. To see why:
   The computed verdict stays in the grid beside it.
 - **When it fails:** missing access, timeouts and odd answers all leave
   the page showing the computed evidence. The tab never waits on the model.
+
+---
+
+## Production sign-in settings (not Bedrock, but set them in the same place)
+
+In Elastic Beanstalk → your environment → **Configuration** → **Updates, monitoring, and logging** →
+**Environment properties**, add:
+
+| Name | Value | Why |
+|---|---|---|
+| `LDIS_ALB_ARN` | your load balancer's ARN (EC2 → Load Balancers → select it → **ARN**) | Only sign-in tokens signed by *your* load balancer are accepted. |
+| `SECRET_KEY` | a long random string (for example, run `python3 -c "import secrets; print(secrets.token_hex(32))"`) | Signs the session cookie. |
+
+Until both are set, admins see a "Security:" banner at the top of every page.
+The manual login form is off in production.
+

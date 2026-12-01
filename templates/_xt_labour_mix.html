@@ -8,8 +8,9 @@
     is a measurement on one side of a line, and the page has no basis
     for calling 97% of plan a problem. -#}
 {% set x = sv.mix %}
-{% macro pct(v) -%}
-  {%- if v is none %}—{% else %}<span class="{{ 'xm-below' if (v | round | int) < 100 }}">{{ v | round | int }}%</span>{% endif -%}
+{% macro pct(v, cover=none) -%}
+  {%- if v is none %}—{% else %}<span class="{{ 'xm-below' if (v | round | int) < 100 }}">{{ v | round | int }}%</span>
+  {%- if cover is not none and cover < 0.995 %} <span class="xm-dim" title="Only these hours had a plan to measure against">on {{ (cover * 100) | round | int }}% of hours</span>{% endif %}{% endif -%}
 {%- endmacro %}
 {% macro hours_share(h, share) -%}
   {{ '{:,.0f}'.format(h) }} h{% if share is not none %} <span class="xm-dim">· {{ (share * 100) | round | int }}%</span>{% endif %}
@@ -69,8 +70,8 @@
             <th scope="row">{{ o.shift | capitalize }}</th>
             <td>{{ hours_share(o.vet.hours, o.vet_share) }}</td>
             <td>{{ hours_share(o.xt.hours, o.xt_share) }}</td>
-            <td class="xm-pct">{{ pct(o.vet.pct) }}</td>
-            <td class="xm-pct">{{ pct(o.xt.pct) }}</td>
+            <td class="xm-pct">{{ pct(o.vet.pct, o.vet.plan_cover) }}</td>
+            <td class="xm-pct">{{ pct(o.xt.pct, o.xt.plan_cover) }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -105,8 +106,8 @@
             <td>{{ hours_share(r.vet.hours, r.vet_share) }}</td>
             <td>{{ hours_share(r.xt.hours, r.xt_share) }}</td>
             <td class="num">{{ r.plan if r.plan is not none else '—' }}</td>
-            <td>{% if r.vet.rate is not none %}{{ r.vet.rate }} · {{ pct(r.vet.pct) }}{% else %}—{% endif %}</td>
-            <td>{% if r.xt.rate is not none %}{{ r.xt.rate }} · {{ pct(r.xt.pct) }}{% else %}—{% endif %}</td>
+            <td>{% if r.vet.rate is not none %}{{ r.vet.rate }} · {{ pct(r.vet.pct, r.vet.plan_cover) }}{% else %}—{% endif %}</td>
+            <td>{% if r.xt.rate is not none %}{{ r.xt.rate }} · {{ pct(r.xt.pct, r.xt.plan_cover) }}{% else %}—{% endif %}</td>
             <td class="xm-chev">{% if r.by_dept %}<button type="button" class="xm-toggle" aria-expanded="false"
                 aria-controls="xm-row-{{ loop.index }}" title="Cross-trainees by home department">›</button>{% endif %}</td>
           </tr>
@@ -122,7 +123,7 @@
                     {% for b in r.by_dept %}
                     <tr><th scope="row">{{ b.department }}</th><td class="num">{{ b.people }}</td>
                       <td class="num">{{ '{:,.0f}'.format(b.hours) }}</td><td class="num">{{ b.rate if b.rate is not none else '—' }}</td>
-                      <td class="num">{{ pct(b.pct) }}</td></tr>
+                      <td class="num">{{ pct(b.pct, b.plan_cover) }}</td></tr>
                     {% endfor %}
                   </tbody>
                 </table>

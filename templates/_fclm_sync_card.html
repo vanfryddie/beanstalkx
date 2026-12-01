@@ -23,6 +23,7 @@
     <span>Trained status: {% if f.hours_table.from_fclm %}from FCLM{% if f.hours %}, rebuilt {{ (f.hours.taken_at or '')[:16].replace('T', ' ') }}{% if hb.people %} · {{ '{:,}'.format(hb.people) }} people{% endif %}{% endif %}
       {% if fclm_coverage < 177 %}<span class="fsync-warn">· on {{ fclm_coverage }} of 180 days: until the history is filled, some people trained 2–6 months ago read as Lapsed</span>{% endif %}
       {% elif f.hours_table.n %}<span class="fsync-warn">still the last LDMT upload — replaced on the first sync that brings FCLM history</span>{% else %}none yet — built on the first sync{% endif %}
+      {% if hb.held %}<span class="fsync-warn">· {{ hb.held }} status{{ 'es' if hb.held != 1 }} held at what they were: lowering them needs history not read yet</span>{% endif %}
       {% if hb.areas_without_department %}<span class="fsync-warn">· management areas with no department (map them below): {{ hb.areas_without_department | join(', ') }}</span>{% endif %}</span>
     <span>Roster: {% if f.roster %}{{ f.roster.status }} {{ f.roster.sync_date }}{% if f.roster.status == 'complete' %} · {{ '{:,}'.format(f.roster.row_count or 0) }} people{% elif f.roster.status == 'refused' %} — the page returned {{ f.roster_detail.received }} people against {{ f.roster_detail.current }} on record, so the roster was kept{% endif %}{% else %}not read yet{% endif %}</span>
   </div>

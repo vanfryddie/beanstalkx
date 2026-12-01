@@ -5,6 +5,7 @@ import uuid
 import csv
 import io
 import hashlib
+import logging
 from collections import defaultdict
 from urllib.parse import urlsplit, urlencode, parse_qsl
 from datetime import date, datetime, timedelta
@@ -22,7 +23,48 @@ import xt_planning
 from concurrent.futures import ThreadPoolExecutor
 
 application = Flask(__name__)
-application.secret_key = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+# Production is the EB environment behind the ALB: RDS configured, said so
+# outright, or the ALB's ARN given for checking the sign-in tokens.
+PRODUCTION = bool(os.environ.get("RDS_HOSTNAME") or os.environ.get("LDIS_ENV") == "production"
+                  or os.environ.get("LDIS_ALB_ARN"))
+# The manual login (type a login, pick a role) exists for local
+# development with no ALB in front. In production it would let anyone who
+# reaches the instance directly sign in as anyone, admin included, so it
+# is off there — unless someone deliberately turns it back on.
+MANUAL_LOGIN_ALLOWED = not PRODUCTION or os.environ.get("LDIS_ALLOW_MANUAL_LOGIN") == "1"
+
+
+def _session_secret():
+    """The key sessions are signed with. A session carries the login and
+    role, so a guessable key lets anyone forge an admin's. SECRET_KEY when
+    set; else, in production, one derived from the database password —
+    secret, the same in every worker and across restarts, and not in the
+    code; else a random one (sessions then end on every restart). The old
+    literal default is used only for local development."""
+    if os.environ.get("SECRET_KEY"):
+        return os.environ["SECRET_KEY"]
+    if not PRODUCTION:
+        return "dev-secret-change-me"
+    password = os.environ.get("RDS_PASSWORD")
+    if not password and os.environ.get("DATABASE_URL"):
+        from urllib.parse import urlsplit as _split
+        password = _split(os.environ["DATABASE_URL"]).password
+    if password:
+        return hashlib.sha256(("ldis-session-key\x00" + password).encode()).hexdigest()
+    logging.getLogger(__name__).critical("SECRET_KEY is not set and no database password to derive one from: "
+                                         "using a random session key, so sessions end on every restart.")
+    return uuid.uuid4().hex + uuid.uuid4().hex
+
+
+application.secret_key = _session_secret()
+SECURITY_WARNINGS = [w for w, on in (
+    ("SECRET_KEY is not set in the environment; sessions are signed with a key derived from the database password. "
+     "Set SECRET_KEY in the Elastic Beanstalk environment properties.", PRODUCTION and not os.environ.get("SECRET_KEY")),
+    ("LDIS_ALB_ARN is not set, so sign-in tokens from any load balancer in the region are accepted. Set it to this "
+     "site's ALB ARN in the Elastic Beanstalk environment properties.", PRODUCTION and not os.environ.get("LDIS_ALB_ARN")),
+    ("The manual login is switched on in production (LDIS_ALLOW_MANUAL_LOGIN=1): anyone who reaches the instance "
+     "can sign in as anyone.", PRODUCTION and MANUAL_LOGIN_ALLOWED),
+) if on]
 app = application
 
 ROLES = {
@@ -1752,6 +1794,10 @@ def establish_identity():
     dev (running application.py directly with no ALB in front) — the manual
     login form on / is the fallback for that case only."""
     identity = _identity_from_request()
+    if not identity and not MANUAL_LOGIN_ALLOWED and session.get("auth_source") == "manual":
+        # A manual session has no place in production: whatever made it —
+        # an old deploy, or a forged cookie — it is not a signed identity.
+        session.clear()
     if identity:
         session["login"] = identity["login"]
         session["role"] = identity["role"]
@@ -1958,6 +2004,7 @@ def _login_context():
         "current_site": db.get_current_site(),
         "all_sites": db.get_sites(),
         "is_global_admin": db.is_global_admin(session.get("login")) or session.get("login") in BOOTSTRAP_ADMIN_LOGINS,
+        "security_warnings": SECURITY_WARNINGS if effective in ADMIN_TIER_ROLES else [],
     }
 
 
@@ -1976,6 +2023,9 @@ def login():
     # The role dropdown here only takes effect the *first* time a given
     # login is seen — same as production, role changes after that only
     # come from L&D Settings, not by picking a different option here.
+    if request.method == "POST" and not MANUAL_LOGIN_ALLOWED:
+        return _deny("Sign in through the company link: this console takes its sign-in from Federate, "
+                     "not from a form.")
     if request.method == "POST":
         login_id = request.form.get("login_id", "").strip().lower()
         chosen = request.form.get("role") or None
@@ -1992,7 +2042,8 @@ def login():
         return redirect(url_for("overview") if session["role"] else url_for("scorecards"))
 
     freshness = db.data_freshness()
-    return render_template("login.html", **_login_context(), roles=ROLES, freshness=freshness)
+    return render_template("login.html", **_login_context(), roles=ROLES, freshness=freshness,
+                           manual_login_allowed=MANUAL_LOGIN_ALLOWED)
 
 
 @application.route("/logout")
@@ -3737,7 +3788,22 @@ def _xt_defined_paths(scenario):
 def _xt_paths_with_sources(scenario):
     """The defined paths, each with the departments it trains people
     from. Shared by the Cross Learning Model and the standards
-    evaluation, which must agree on what a standard's source is."""
+    evaluation, which must agree on what a standard's source is.
+
+    Built once per request: the model tab asked three times, at 60 ms a
+    time. Callers filter or read the list, never change it — copies are
+    handed out all the same, as cheap insurance."""
+    from flask import g, has_request_context
+    if has_request_context():
+        memo = g.setdefault("_xt_paths", {})
+        key = (db.get_current_site(), scenario)
+        if key not in memo:
+            memo[key] = _xt_paths_with_sources_uncached(scenario)
+        return [dict(p) for p in memo[key]]
+    return _xt_paths_with_sources_uncached(scenario)
+
+
+def _xt_paths_with_sources_uncached(scenario):
     paths = _xt_defined_paths(scenario)
     sources_by_standard = {d["id"]: d.get("source") or [] for d in db.get_xt_standard_defs(scenario)}
     internal_sources = {t["label"]: [t["source_dept"]] for t in db.get_internal_xt_targets()
@@ -5352,6 +5418,8 @@ def _xt_cell_text(cell, bar):
         line = f"Hold for {cell.get('season') or 'the season'} · replay says {cell.get('held_from')}"
     elif verdict == "fix_rate":
         line = f"Keep {cell['target']} · fix the rate first"
+    elif verdict == "conflict":
+        line = f"Keep {cell['target']} · donors shared: set priority"
     elif verdict == "home_only":
         line = "Home team only" + (f" · hire {cell['hire']}" if cell.get("hire") else " · remove standard")
     else:
@@ -5362,7 +5430,7 @@ def _xt_cell_text(cell, bar):
         line = f"Keep {cell['target']} · too few shifts ({cell['days']})"
     if cell.get("not_run"):
         line = "Not run on this shift (your answer)"
-    if cell.get("contention") and cell.get("shared_coverage") is not None \
+    if verdict != "conflict" and cell.get("contention") and cell.get("shared_coverage") is not None \
             and cell["shared_coverage"] < (cell.get("coverage") or 0):
         line += " · shared spare"
     if cell.get("training_hours"):
@@ -5386,6 +5454,9 @@ def _xt_change_headline(cell):
         where = cell["owner"] if (cell["owner"] or "").lower() == cell["process"].lower() \
             else f"{cell['owner']} for {cell['process']}"
         return f"Hire {cell.get('hire') or '?'} veterans into {where}"
+    if v == "conflict":
+        return (f"{sources} → {cell['process']}: covered only while it has the spare people to itself "
+                f"({round((cell.get('shared_coverage') or 0) * 100)}% shared) — set priority")
     if v == "fix_rate":
         return (f"Keep {sources} → {cell['process']} at {cell['target']}: the misses were rate, not people "
                 f"(the replay alone: {cell.get('rate_from')})")
@@ -5518,7 +5589,13 @@ def build_standards_view(scenario="general"):
     weeks_ahead = int(editing["weeks"]) if editing else 4
     view["editing"] = editing
     view["edit_start"], view["edit_weeks"] = start.isoformat(), weeks_ahead
-    view["forecast"] = xt_planning.forecast_table(fprep, start=start, weeks=weeks_ahead)
+    # The forecast and its backtests change only with the data, which the
+    # prepared-data cache already keys on: kept with it, not refitted on
+    # every view (it was a third of a warm page).
+    forecast_key = ("forecast", start.isoformat(), weeks_ahead)
+    if forecast_key not in _m["evaluations"]:
+        _m["evaluations"][forecast_key] = xt_planning.forecast_table(fprep, start=start, weeks=weeks_ahead)
+    view["forecast"] = _m["evaluations"][forecast_key]
     _xt_attach_ai(view, scenario_name)
     view["path_overview"] = _xt_path_overview(paths, result, settings["process_aliases"])
     return view
@@ -5597,6 +5674,8 @@ def _xt_path_recommendation(cell, path_target, share):
         return path_target, f"hold for {cell.get('season') or 'the season'}"
     if v == "fix_rate":
         return path_target, "keep: fix the rate first"
+    if v == "conflict":
+        return path_target, "keep: donors shared, set priority"
     if v == "no_data":
         return path_target, "keep: no data to judge"
     if cell.get("thin_from"):
@@ -5848,7 +5927,12 @@ def build_labour_mix_view(scenario="general"):
     department = (request.args.get("lm_dept") or "").strip() or None
     shift = request.args.get("lm_shift") if request.args.get("lm_shift") in xt_planning.SHIFT_GROUPS else None
     start, end = xt_planning.period_bounds(key, kind)
-    mix = xt_planning.labour_mix(prep, start, end, department, shift)
+    # Kept with the prepared data, like the evaluations: the same period
+    # and filters give the same mix until the data changes.
+    mix_key = ("mix", start, end, department, shift)
+    if mix_key not in _memo["evaluations"]:
+        _memo["evaluations"][mix_key] = xt_planning.labour_mix(prep, start, end, department, shift)
+    mix = _memo["evaluations"][mix_key]
     show_all = request.args.get("lm_all") == "1"
     return {
         "ready": True, "sample": sample, "kind": key and kind, "key": key,
@@ -6278,7 +6362,8 @@ def _xt_attach_ai(view, scenario="general"):
                 changes.append(cell)
         elif cell in result["changes"]:
             changes.append(cell)
-    order = {"home_only": 0, "hire": 1, "increase": 2, "fix_rate": 3, "switch": 4, "decrease": 5, "hold": 6, "keep": 7}
+    order = {"home_only": 0, "hire": 1, "conflict": 2, "increase": 3, "fix_rate": 4, "switch": 5, "decrease": 6,
+             "hold": 7, "keep": 8}
     changes.sort(key=lambda c: (order.get(c.get("shown_verdict") or c["verdict"], 8), c["process"]))
     for cell in changes:
         cell.setdefault("headline", _xt_change_headline(cell))
@@ -7772,6 +7857,23 @@ def ld_management():
     return redirect(url_for("ld_shift", shift="early", **request.args))
 
 
+def _may_use_site(login_id, site_code):
+    """Whether someone may work in a site: a global or bootstrap admin, a
+    role from their LDAP groups (those apply network-wide), or a role in
+    that site's own user roles. A site is a separate database, so its
+    roles are looked up there — and the request's site put back after."""
+    if db.is_global_admin(login_id) or login_id in BOOTSTRAP_ADMIN_LOGINS:
+        return True
+    if _role_from_groups(session.get("ldap_groups")):
+        return True
+    current = db.get_current_site()
+    try:
+        db.set_current_site(site_code)
+        return db.get_user_role(login_id) is not None
+    finally:
+        db.set_current_site(current)
+
+
 @application.route("/site/switch", methods=["POST"])
 def site_switch():
     login_id = _require_login()
@@ -7780,6 +7882,9 @@ def site_switch():
     site_code = (request.form.get("site_code") or "").strip().upper()
     if site_code != db.DEFAULT_SITE_CODE and not db.get_site(site_code):
         flash("That site doesn't exist.", "warning")
+        return redirect(request.referrer or url_for("overview"))
+    if not _may_use_site(login_id, site_code):
+        flash(f"You have no role at {site_code}. Ask that site's admin to add you.", "warning")
         return redirect(request.referrer or url_for("overview"))
     session["site"] = site_code
     flash(f"Switched to {site_code}.", "info")

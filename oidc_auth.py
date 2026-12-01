@@ -9,8 +9,10 @@ call back to Federate needed on every request. Docs:
 https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-authenticate-users.html
 """
 import os
+import re
 import json
 import base64
+import logging
 import urllib.request
 
 import jwt
@@ -20,6 +22,17 @@ REGION = os.environ.get("AWS_REGION", "eu-west-1")
 ALB_PUBLIC_KEY_ENDPOINT = f"https://public-keys.auth.elb.{REGION}.amazonaws.com/"
 
 _key_cache = {}
+log = logging.getLogger(__name__)
+
+# The ARN of this site's own load balancer. AWS signs these tokens with a
+# per-region key that every ALB in the region shares, so a valid signature
+# alone proves only that *an* ALB signed it — someone with their own ALB
+# and their own identity provider can mint one naming anybody. AWS's
+# guidance is to check the token's `signer` against your ALB's ARN; set
+# LDIS_ALB_ARN in the environment and anything else is refused.
+EXPECTED_SIGNER = (os.environ.get("LDIS_ALB_ARN") or "").strip() or None
+# A key id goes into the public-key URL: only the shape AWS uses.
+_KID_RE = re.compile(r"^[A-Za-z0-9-]{1,128}$")
 
 
 def _get_alb_public_key(kid):
@@ -43,6 +56,12 @@ def decode_oidc_header(header_value):
     try:
         headers = jwt.get_unverified_header(header_value)
         kid = headers["kid"]
+        if not _KID_RE.match(str(kid)):
+            log.warning("OIDC header refused: key id %r is not one AWS issues", kid)
+            return None
+        if EXPECTED_SIGNER and headers.get("signer") != EXPECTED_SIGNER:
+            log.warning("OIDC header refused: signed by %r, not this site's load balancer", headers.get("signer"))
+            return None
         key = _get_alb_public_key(kid)
         claims = jwt.decode(header_value, key=key, algorithms=["ES256"])
         return claims

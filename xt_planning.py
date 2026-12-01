@@ -97,6 +97,12 @@ class Prepared:
                 self.code[login] = r["shift_pattern"]
                 self.person_shift[login] = r.get("shift") or self.person_shift.get(login)
 
+        # Each person's home department, normalised once. The replay asked
+        # for it per present person, per shift, per standard and per
+        # candidate source — nine million calls on a sample site's first
+        # load, ten of its twenty-five seconds.
+        self.home_key = {login: _key(dept) for login, dept in self.home.items()}
+
         # People per (department, shift): the population a presence
         # share is measured against.
         self.people = defaultdict(set)
@@ -119,9 +125,15 @@ class Prepared:
         # that day is reported under Central in the labour mix.
         self.central = set()
         lengths = defaultdict(list)
+        # The dates each code's schedule covers: a date past the end of the
+        # loaded export is unknown, not a day off. Read as "off", every day
+        # beyond the last SSPOT file showed nobody scheduled.
+        self.calendar_span = {}
         for row in data.get("calendar") or []:
             self.scheduled.add((row["shift_code"], row["work_date"]))
             self.calendar_codes.add(row["shift_code"])
+            lo, hi = self.calendar_span.get(row["shift_code"], (row["work_date"], row["work_date"]))
+            self.calendar_span[row["shift_code"]] = (min(lo, row["work_date"]), max(hi, row["work_date"]))
             if (row.get("pattern") or "").strip().lower() == "central":
                 self.central.add((row["shift_code"], row["work_date"]))
             if row.get("hours") and row.get("shift"):
@@ -146,6 +158,15 @@ class Prepared:
             d, s, p = row["work_date"], row["shift"], _key(row["process"])
             self.present[(d, s)].add(login)
             self.work[(d, s, p)].append((login, row.get("units") or 0.0, row["hours"]))
+        # Who was in, by home department, and the work by process: what the
+        # replay and the rates look up thousands of times, indexed once.
+        self.present_by_dept = defaultdict(lambda: defaultdict(set))
+        for (d, s), logins in self.present.items():
+            for login in logins:
+                self.present_by_dept[(d, s)][self.home_key.get(login, "")].add(login)
+        self.work_by_process = defaultdict(list)
+        for (d, s, p), rows in self.work.items():
+            self.work_by_process[p].append((d, s, rows))
 
         # Which department owns a process: the file says so where it can;
         # otherwise whichever department most of its trained people
@@ -155,7 +176,7 @@ class Prepared:
             if owner_votes.get(p):
                 self.owner[p] = _key(owner_votes[p].most_common(1)[0][0])
             else:
-                homes = Counter(_key(self.home[l]) for l in self.trained.get(p, ()) if l in self.home)
+                homes = Counter(self.home_key[l] for l in self.trained.get(p, ()) if l in self.home)
                 self.owner[p] = homes.most_common(1)[0][0] if homes else None
                 if self.owner[p]:
                     self.departments.setdefault(self.owner[p], self.owner[p])
@@ -188,10 +209,15 @@ class Prepared:
         return self.length_by_day.get((day, shift)) or self.shift_hours
 
     def is_scheduled(self, login, day):
-        """True, False, or None when the person's code is not in the
-        calendar at all — unknown is reported, never guessed."""
+        """True, False, or None when the calendar cannot say: the person's
+        code is not in it, or the date is outside the dates it covers for
+        that code. Unknown is reported, never guessed."""
         code = self.code.get(login)
         if not code or code not in self.calendar_codes:
+            return None
+        day = day.isoformat() if isinstance(day, date) else day
+        lo, hi = self.calendar_span[code]
+        if not lo <= day <= hi:
             return None
         return (code, day) in self.scheduled
 
@@ -204,11 +230,11 @@ class Prepared:
             return self._rates[cache_key]
         owner = self.owner.get(process)
         units = hours = 0.0
-        for (d, s, p), rows in self.work.items():
-            if p != process or not (self.window_start <= d < self.window_end):
+        for d, s, rows in self.work_by_process.get(process, ()):
+            if not (self.window_start <= d < self.window_end):
                 continue
             for login, u, h in rows:
-                home = _key(self.home.get(login))
+                home = self.home_key.get(login, "")
                 if group == "vet" and home != owner:
                     continue
                 if group == "xt" and (home == owner or not home):
@@ -256,8 +282,7 @@ class Prepared:
         return self._rates[key]
 
     def _dept_spare(self, dept, day, shift):
-        present = sum(1 for l in self.present.get((day, shift), ())
-                      if _key(self.home.get(l)) == dept)
+        present = len(self.present_by_dept.get((day, shift), {}).get(dept, ()))
         need_hours = 0.0
         for p in self.owned.get(dept, ()):
             row = self.pday.get((day, shift, p))
@@ -294,9 +319,11 @@ def _replay_days(prep, process, shift, sources, vet_rate, xt_rates, keep_day=Non
         if not demand:
             continue
         length = prep.length(d, s)
-        vets = sum(1 for l in prep.present.get((d, s), ())
-                   if _key(prep.home.get(l)) == owner
-                   and (l in prep.trained.get(process, ()) or not prep.trained.get(process)))
+        # No owner, no veterans: people with no home department are not
+        # the owner's, however blank both are.
+        in_from_owner = prep.present_by_dept.get((d, s), {}).get(owner, set()) if owner else set()
+        trained = prep.trained.get(process)
+        vets = len(in_from_owner & trained) if trained else len(in_from_owner)
         # A department that owns several processes (RSP: Pick and Stow)
         # splits its people between them; counting every RSP veteran on
         # Pick and again on Stow would cover both twice over. The split
@@ -312,8 +339,8 @@ def _replay_days(prep, process, shift, sources, vet_rate, xt_rates, keep_day=Non
         actual_rate = (row["units"] / row["hours"]) if row.get("units") and row.get("hours") else None
         missed = bool((row.get("plan_units") and (row.get("units") or 0) < row["plan_units"] * 0.999)
                       or (row.get("plan_rate") and actual_rate and actual_rate < row["plan_rate"]))
-        xt_working = Counter(_key(prep.home.get(l)) for l, _u, h in prep.work.get((d, s, process), ())
-                             if h and _key(prep.home.get(l)) != owner)
+        xt_working = Counter(prep.home_key.get(l, "") for l, _u, h in prep.work.get((d, s, process), ())
+                             if h and prep.home_key.get(l, "") != owner)
         days.append({
             "day": d, "demand": demand, "length": length,
             "owner_share": prep.presence_share(owner, d, s),
@@ -766,7 +793,7 @@ def shift_diagnosis(prep, cell):
         units, hours = row.get("units") or 0.0, row.get("hours") or 0.0
         groups = {"vet": [0.0, 0.0], "xt": [0.0, 0.0]}
         for login, u, h in prep.work.get((day, shift, process), ()):
-            home = _key(prep.home.get(login))
+            home = prep.home_key.get(login, "")
             g = groups["vet"] if home and home == owner else groups["xt"]
             g[0] += u
             g[1] += h
@@ -835,6 +862,23 @@ def shift_diagnosis(prep, cell):
 RATE_SHARE_LIMIT = 0.5
 
 
+def _donor_check(cell):
+    """A standard that covers its shifts only while it has its source
+    departments' spare people to itself is not covered: shared with the
+    other standards that draw on the same people that day, it falls below
+    the bar. The verdict says so instead of "keep" — with the target kept,
+    because which standard should give way is a manager's call (the
+    lending-priority question), and the cheapest other source to turn to."""
+    shared = cell.get("shared_coverage")
+    if shared is None or cell["verdict"] not in ("keep", "hold", "decrease") \
+            or shared >= cell["bar"] - 1e-9 or (cell.get("coverage") or 0) < cell["bar"] - 1e-9:
+        return
+    options = [o for o in cell.get("options") or [] if o.get("target") is not None]
+    way_out = min(options, key=lambda o: (o["new_trainees"], o["target"]), default=None)
+    cell.update(donor_from=cell["verdict"], way_out=way_out, verdict="conflict", new_target=None,
+                new_trainees=0, training_hours=0)
+
+
 def _rate_check(cell):
     """An increase proposed for shifts that were lost to rate, not to
     people, buys headcount to make up for a rate gap: at the cross-trainee
@@ -897,7 +941,7 @@ def rate_table(prep, min_hours=8.0):
             continue
         owner = prep.owner.get(p)
         for login, u, h in rows:
-            home = _key(prep.home.get(login))
+            home = prep.home_key.get(login, "")
             if not home:
                 continue
             group = "vet" if home == owner else "xt"
@@ -944,7 +988,12 @@ def _shared_contention(prep, results, settings):
     arithmetic — but it reports, per standard, on how many shifts it was
     contended and what its coverage is when the people are shared."""
     priority = settings.get("lend_priority") or {}
-    claims = defaultdict(lambda: defaultdict(list))      # (dept, shift) -> day -> [(cell, d, ask)]
+    # A replayed shift is its date and the past day it was played against.
+    # A scenario plays each future day against several past same weekdays,
+    # all carrying the same date; keyed by the date alone, a standard
+    # contended with its own replays and every one of them took the last
+    # one's share, so shared coverage on a scenario fell to a few percent.
+    claims = defaultdict(lambda: defaultdict(list))      # (dept, shift) -> shift key -> [(cell, d, ask)]
     for cell in results:
         weights = cell.get("weights") or {}
         if cell["verdict"] == "no_data" or not weights:
@@ -953,7 +1002,7 @@ def _shared_contention(prep, results, settings):
             for S, w in weights.items():
                 ask = cell["target"] * w * d["share"][S]
                 if ask > 0:
-                    claims[(S, cell["shift"])][d["day"]].append((cell, d, ask))
+                    claims[(S, cell["shift"])][(d["day"], d.get("as_on"))].append((cell, d, ask))
     lend_override = defaultdict(dict)                    # id(cell) -> (day, dept) -> lend
     contended = defaultdict(lambda: defaultdict(set))    # id(cell) -> dept -> days
     rivals = defaultdict(lambda: defaultdict(set))
@@ -988,7 +1037,7 @@ def _shared_contention(prep, results, settings):
         for d in cell["_days"]:
             output = d["vet_output"]
             for S, w in weights.items():
-                lend = lend_override[id(cell)].get((d["day"], S),
+                lend = lend_override[id(cell)].get(((d["day"], d.get("as_on")), S),
                                                    min(cell["target"] * w * d["share"][S], max(0.0, d["spare"][S])))
                 output += lend * d["length"] * (d["rate"].get(S) or 0.0)
             met += output >= d["demand"]
@@ -1042,6 +1091,16 @@ def evidence(cell):
                      f"at {cell['train_hours']:g} a head.")
     if cell.get("season_note"):
         lines.append(f"Past shifts {cell['season_note']}.")
+    if cell["verdict"] == "conflict":
+        rivals = sorted({r for c in cell.get("contention") or [] for r in c["with"]})
+        lines.append(f"On its own this standard covers {round(cell['coverage'] * 100)}% of shifts, but its source "
+                     f"departments' spare people are also drawn on by {', '.join(rivals)}. Shared out, the current "
+                     f"target covers {round(cell['shared_coverage'] * 100)}% — under the "
+                     f"{round(cell['bar'] * 100)}% bar. Set which standard gets the people first, or source this one "
+                     f"elsewhere"
+                     + (f": {cell['way_out']['department']} at {cell['way_out']['target']} covers "
+                        f"{round(cell['way_out']['coverage'] * 100)}% on its own, {cell['way_out']['new_trainees']} "
+                        f"to train." if cell.get("way_out") else "."))
     if cell["verdict"] == "fix_rate":
         lines.append(f"{round(cell['rate_share'] * 100)}% of the missed shifts were lost to rate, not to people. "
                      f"The replay alone would raise the target to {cell['rate_from']}, "
@@ -1114,6 +1173,8 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
         results.append(result)
     _shared_contention(prep, results, settings)
     for result in results:
+        _donor_check(result)
+    for result in results:
         if result["verdict"] == "no_data":
             continue
         if scenario is None:
@@ -1132,8 +1193,9 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
         result["evidence"] = evidence(result) + diagnosis_lines(result.get("diagnosis"))
     processes = sorted({r["process"] for r in results}, key=lambda x: (prep.departments.get(prep.owner.get(_key(x)), "") or "", x))
     changes = [r for r in results if r["verdict"] in ("increase", "decrease", "switch", "hire", "home_only", "hold",
-                                                      "fix_rate")]
-    order = {"home_only": 0, "hire": 1, "increase": 2, "fix_rate": 3, "switch": 4, "decrease": 5, "hold": 6}
+                                                      "fix_rate", "conflict")]
+    order = {"home_only": 0, "hire": 1, "conflict": 2, "increase": 3, "fix_rate": 4, "switch": 5, "decrease": 6,
+             "hold": 7}
     changes.sort(key=lambda r: (order[r["verdict"]], r["process"], SHIFTS.index(r["shift"])))
     return {
         "cells": {(r["process"], r["shift"]): r for r in results},
@@ -1222,7 +1284,7 @@ def check_prediction(prep, cell, pred, settings, scenario=None):
         if out["coverage"] is not None and out["coverage"] < cell["bar"] - 1e-9 and not hire:
             flags.append(f"below the {round(cell['bar'] * 100)}% bar on the replay")
     computed = cell.get("new_target") if cell.get("new_target") is not None else cell["target"]
-    same = {"keep": ("keep", "hold", "fix_rate"), "hold": ("hold", "keep"), "increase": ("increase",), "decrease": ("decrease",),
+    same = {"keep": ("keep", "hold", "fix_rate", "conflict"), "hold": ("hold", "keep"), "increase": ("increase",), "decrease": ("decrease",),
             "switch": ("switch",), "hire": ("hire",), "remove": ("home_only",)}[action]
     out["agrees"] = cell["verdict"] in same and (target is None or abs(target - computed) <= max(1, round(computed * .1)))
     return out
@@ -1305,7 +1367,7 @@ def day_plan(prep, process, shift, day, volume, rate=None, absence_pct=None,
 
     lenders = []
     allowed = policy_for(prep, p, settings)
-    for dept in sorted({_key(prep.home[l]) for l in trained if l in prep.home} - {owner}):
+    for dept in sorted({prep.home_key[l] for l in trained if l in prep.home} - {owner}):
         people = trained & on_shift(dept)
         # A department the staffing policy keeps off this process is not
         # a lender, however many of its people are trained on it.
@@ -1372,7 +1434,7 @@ def day_plan(prep, process, shift, day, volume, rate=None, absence_pct=None,
         if not demand or abs(demand - volume) > volume * settings["similar_band"]:
             continue
         rows = prep.work.get((d, s, p), ())
-        by_dept = Counter(_key(prep.home.get(l)) for l, _u, h in rows if h)
+        by_dept = Counter(prep.home_key.get(l, "") for l, _u, h in rows if h)
         met = not ((row.get("plan_units") and (row.get("units") or 0) < row["plan_units"] * 0.999)
                    or (row.get("plan_rate") and row.get("hours") and
                        (row.get("units") or 0) / row["hours"] < row["plan_rate"]))
@@ -1558,9 +1620,12 @@ def sample_data(standards, owners=None, today=None, weeks=12, seed=7):
                 busy.add(login)
                 done[p] += u
                 worked[p] += length
+            # Sorted once for the day and shift: the draw must not follow the
+            # hash seed, and sorting per process cost 15,000 sorts a load.
+            in_order = sorted(present)
             # First every department covers its own work with its own people...
             for p in demand:
-                crew = [l for l in sorted(present) if home[l] == owners[p] and l in trained[p] and l not in busy]
+                crew = [l for l in in_order if home[l] == owners[p] and l in trained[p] and l not in busy]
                 rnd.shuffle(crew)
                 for l in crew:
                     if done[p] >= demand[p]:
@@ -1569,7 +1634,7 @@ def sample_data(standards, owners=None, today=None, weeks=12, seed=7):
             # ...then what is left is covered by cross-trainees whose own
             # department did not need them, as far as there are any.
             for p in demand:
-                movers = [l for l in sorted(present) if home[l] != owners[p] and l in trained[p] and l not in busy]
+                movers = [l for l in in_order if home[l] != owners[p] and l in trained[p] and l not in busy]
                 rnd.shuffle(movers)
                 for l in movers:
                     if done[p] >= demand[p]:
@@ -1647,6 +1712,12 @@ def available_periods(prep, kind, limit=12):
     return keys, (finished[0] if finished else (keys[0] if keys else None))
 
 
+def _mix_bucket():
+    """hours, units, planned units (hours × plan), people, units and hours
+    on work that had a plan."""
+    return [0.0, 0.0, 0.0, set(), 0.0, 0.0]
+
+
 def labour_mix(prep, start, end, department=None, shift=None):
     """Hours and rate against plan, veterans against cross-trainees, per
     process and shift, and summed per shift.
@@ -1683,28 +1754,38 @@ def labour_mix(prep, start, end, department=None, shift=None):
             group = "central" if (prep.code.get(login), d) in prep.central else s
             if shift and group != shift:
                 continue
-            home = _key(prep.home.get(login))
+            home = prep.home_key.get(login, "")
             if not home:
                 unknown_hours += hours
                 continue
             side = "vet" if home == owner else "xt"
             c = cells.setdefault((p, group), {
-                "vet": [0.0, 0.0, 0.0, set()], "xt": [0.0, 0.0, 0.0, set()],
-                "plan_hours": 0.0, "plan_weighted": 0.0, "by_dept": defaultdict(lambda: [0.0, 0.0, 0.0, set()])})
+                "vet": _mix_bucket(), "xt": _mix_bucket(),
+                "plan_hours": 0.0, "plan_weighted": 0.0, "by_dept": defaultdict(_mix_bucket)})
             for bucket in (c[side],) + ((c["by_dept"][home],) if side == "xt" else ()):
                 bucket[0] += hours
                 bucket[1] += units
-                bucket[2] += hours * plan if plan else 0.0
                 bucket[3].add(login)
+                # Against plan only where there is one: units from hours
+                # with no plan once went into the top of "% of plan" and
+                # nothing into the bottom, so a shift at 100% on its one
+                # planned process read 200% overall.
+                if plan:
+                    bucket[2] += hours * plan
+                    bucket[4] += units
+                    bucket[5] += hours
             if plan:
                 c["plan_hours"] += hours
                 c["plan_weighted"] += hours * plan
 
     def figures(bucket):
-        hours, units, planned, people = bucket
+        hours, units, planned, people, planned_units, planned_hours = bucket
         return {"hours": round(hours, 1), "people": len(people),
                 "rate": round(units / hours, 1) if hours else None,
-                "pct": round(100 * units / planned, 1) if planned else None}
+                "pct": round(100 * planned_units / planned, 1) if planned else None,
+                # The share of these hours "% of plan" rests on: under 1, the
+                # percentage covers only part of the work.
+                "plan_cover": round(planned_hours / hours, 3) if hours else None}
 
     detail = []
     totals = {}
@@ -1720,9 +1801,9 @@ def labour_mix(prep, start, end, department=None, shift=None):
             "by_dept": sorted(({"department": prep.departments.get(k, k), **figures(v)}
                                for k, v in c["by_dept"].items()), key=lambda x: -x["hours"]),
         })
-        t = totals.setdefault(group, {"vet": [0.0, 0.0, 0.0, set()], "xt": [0.0, 0.0, 0.0, set()]})
+        t = totals.setdefault(group, {"vet": _mix_bucket(), "xt": _mix_bucket()})
         for side in ("vet", "xt"):
-            for i in range(3):
+            for i in (0, 1, 2, 4, 5):
                 t[side][i] += c[side][i]
             t[side][3] |= c[side][3]
     overview = []
@@ -1948,7 +2029,7 @@ def _historical_peak(prep, process, shift):
     peak = 0
     for (d, s, p), rows in prep.work.items():
         if p == process and s == shift:
-            peak = max(peak, sum(1 for l, _u, h in rows if h and _key(prep.home.get(l)) != owner))
+            peak = max(peak, sum(1 for l, _u, h in rows if h and prep.home_key.get(l, "") != owner))
     return peak
 
 

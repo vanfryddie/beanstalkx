@@ -281,11 +281,46 @@ conn = db.get_db()
 n = conn.execute("SELECT COUNT(*) AS n FROM associate_day WHERE work_date = ?", (DAY,)).fetchone()["n"]
 conn.close()
 check("reading a day again replaces it rather than doubling it", n == len(assoc), (n, len(assoc)))
-partial = db.record_fclm_day(DAY, rows, ppr_items, ["pack_single"], taken_by="test")
-check("a day with a failed process is stored but marked partial", partial["status"] == "partial")
-check("and is due again", DAY in [d["date"] for d in db.fclm_due_days()])
-db.record_fclm_day(DAY, rows, ppr_items, [], taken_by="test")
-check("once complete it is not due", DAY not in [d["date"] for d in db.fclm_due_days()])
+# Read again over a whole day, with one path failing this time: the
+# path's rows from the whole read stay, so the day stays whole. It once
+# shrank — a complete day of two processes became one.
+again = db.record_fclm_day(DAY, [r for r in rows if r.get("process_key") != "each_stp"], ppr_items, ["each_stp"],
+                           taken_by="test")
+conn = db.get_db()
+after = {x["process"] for x in conn.execute("SELECT DISTINCT process FROM associate_day WHERE work_date = ?",
+                                            (DAY,)).fetchall()}
+conn.close()
+check("a read of a whole day where one path fails keeps that path's rows, and the day stays whole",
+      again["status"] == "complete" and again.get("kept_from_earlier_read") in (["each_stp"], "all")
+      and {"Stow Each Nike", "Stow Each Nike Light"} <= after, (again["status"], after))
+# The read above came back with nothing at all, so it never reached the
+# partial-read path. This one reads another path and fails Each StP: the
+# new path's rows replace only that path, and Each StP's rows from the
+# whole read stay. A review found the first version of this test passing
+# with every partial read wiping the day.
+other = {"employee_id": "900000006", "process_key": "pack_single", "process_id": "1002993",
+         "function_name": "Pack Single", "paid_hours": 3, "units": 120}
+conn = db.get_db()
+stp_before = conn.execute("SELECT COUNT(*) AS n FROM fclm_stream_rows WHERE span = 'day' AND period = ? "
+                          "AND process_id = ?", (DAY, "1003016")).fetchone()["n"]
+conn.close()
+mixed = db.record_fclm_day(DAY, [other], ppr_items, ["each_stp"], taken_by="test")
+conn = db.get_db()
+after = {x["process"] for x in conn.execute("SELECT DISTINCT process FROM associate_day WHERE work_date = ?",
+                                            (DAY,)).fetchall()}
+stp_rows = conn.execute("SELECT COUNT(*) AS n FROM fclm_stream_rows WHERE span = 'day' AND period = ? "
+                        "AND process_id = ?", (DAY, "1003016")).fetchone()["n"]
+conn.close()
+check("a read where one path fails and another comes back replaces only the path it read",
+      stp_rows == stp_before > 0 and {"Stow Each Nike", "Stow Each Nike Light"} <= after
+      and mixed["status"] == "complete", (mixed["status"], stp_rows, stp_before, after))
+db.record_fclm_day(DAY, rows, ppr_items, [], taken_by="test")      # back to the day the later checks expect
+FRESH =(date.today() - timedelta(days=5)).isoformat()
+partial = db.record_fclm_day(FRESH, rows, ppr_items, ["pack_single"], taken_by="test")
+check("a first read with a failed process is stored but marked partial", partial["status"] == "partial")
+check("and is due again", FRESH in [d["date"] for d in db.fclm_due_days()])
+db.record_fclm_day(FRESH, rows, ppr_items, [], taken_by="test")
+check("once complete it is not due", FRESH not in [d["date"] for d in db.fclm_due_days()])
 due = db.fclm_due_days()
 check("the newest missing days come first, a few per run",
       len(due) == db.get_fclm_sync_settings()["days_per_run"] and due[0]["date"] > due[1]["date"], len(due))
@@ -491,6 +526,42 @@ snaps = conn.execute("SELECT COUNT(*) AS n FROM xt_rollup_snapshots WHERE filena
                      (db.FCLM_HOURS_FILENAME, db._now()[:10])).fetchone()["n"]
 conn.close()
 check("rebuilt twice today, Insights keeps one census for the day", snaps == 1, snaps)
+
+# A downgrade the history read so far cannot prove is held: zqcara's 25
+# hours are 150 days back, so derived she is Refresh. Recorded Proficient,
+# she stays Proficient until the 60 days that would show it are all read.
+conn = db.get_db()
+conn.execute("UPDATE xt_hours SET proficiency_status = 'Proficient', trained_status = 'Trained' "
+             "WHERE employee_login = 'zqcara' AND merged_function = 'Pack Singles'")
+conn.execute("DELETE FROM fclm_sync_log WHERE kind = 'day'")
+conn.commit()
+conn.close()
+r = db.rebuild_hours_from_fclm(taken_by="test", today=TODAY, force=True)
+
+
+def status_of(login):
+    conn = db.get_db()
+    row = conn.execute("SELECT proficiency_status FROM xt_hours WHERE employee_login = ? AND merged_function = ?",
+                       (login, "Pack Singles")).fetchone()
+    conn.close()
+    return row["proficiency_status"] if row else None
+
+
+check("a downgrade the history read so far cannot prove is held, and counted",
+      status_of("zqcara") == "Proficient" and r.get("held", 0) >= 1, (status_of("zqcara"), r.get("held")))
+check("an upgrade is never held", status_of("zqdan") == "Proficient")
+conn = db.get_db()
+for d in range(1, 181):
+    conn.execute("INSERT INTO fclm_sync_log (sync_date, kind, status) VALUES (?,?,?) ON CONFLICT (sync_date, kind) "
+                 "DO UPDATE SET status = excluded.status", ((TODAY - timedelta(days=d)).isoformat(), "day", "complete"))
+conn.commit()
+conn.close()
+db.rebuild_hours_from_fclm(taken_by="test", today=TODAY, force=True)
+check("once the history is read in full, the derived status stands", status_of("zqcara") == "Refresh", status_of("zqcara"))
+conn = db.get_db()
+conn.execute("DELETE FROM fclm_sync_log WHERE kind = 'day'")
+conn.commit()
+conn.close()
 
 conn = db.get_db()
 conn.execute("DELETE FROM app_settings WHERE key = ?", ("fclm_area_departments",))
@@ -755,6 +826,9 @@ conn.execute("INSERT INTO internal_xt_targets (sort_order, direction, label, sou
 conn.execute("INSERT INTO ambassador_process_definitions (department, process, added_by, added_at) VALUES (?,?,?,?)",
              ("RSP", "SmartPaper", "test", db._now()))
 conn.execute("INSERT INTO xt_training_costs (process, train_hours, updated_at) VALUES (?,?,?)", ("Decant", 30, db._now()))
+conn.execute("DELETE FROM xt_scenario_lines")
+conn.execute("INSERT INTO xt_scenario_lines (scenario_id, process, shift, planned_units) VALUES (?,?,?,?)",
+             (1, "pick to rebin", "early", 5000))
 conn.commit()
 conn.close()
 db.set_app_setting("xt_staffing_policies", "Pack Singles = Pack Singles\nRebin = Chutings\ndept:Ship Dock = home", "test")
@@ -765,7 +839,10 @@ internal = conn.execute("SELECT target_process FROM internal_xt_targets WHERE la
 p2r = conn.execute("SELECT target_process FROM internal_xt_targets WHERE label = 'P2R Pack'").fetchone()["target_process"]
 amb = conn.execute("SELECT process FROM ambassador_process_definitions").fetchone()["process"]
 cost = conn.execute("SELECT process FROM xt_training_costs").fetchone()["process"]
+line = conn.execute("SELECT process FROM xt_scenario_lines").fetchone()["process"]
 conn.close()
+check("a scenario's line, keyed lower-case as the evaluation reads it, is renamed and stays lower-case",
+      line == "rsp - pick to rebin", line)
 check("names that are exactly one job are renamed everywhere on their own",
       targets == ["Pack Singles", "RSP - Pick To Rebin", "RSP - Stow"] and amb == "SP - Auto SLAM" and cost == "IB - Decant",
       (targets, amb, cost))
@@ -808,6 +885,7 @@ conn.execute("DELETE FROM xt_standards")
 conn.execute("DELETE FROM internal_xt_targets")
 conn.execute("DELETE FROM ambassador_process_definitions")
 conn.execute("DELETE FROM xt_training_costs")
+conn.execute("DELETE FROM xt_scenario_lines")
 conn.execute("DELETE FROM app_settings WHERE key IN (?,?,?)", ("xt_staffing_policies", "fclm_sql_names", "fclm_rename_log"))
 conn.commit()
 conn.close()

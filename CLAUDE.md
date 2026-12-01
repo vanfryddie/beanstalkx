@@ -23,9 +23,19 @@ python3 perf/test_<name>.py              # one suite
 against the seed, so running one against a database a previous pass has
 already written to fails for reasons that have nothing to do with the code.
 
-Production is Elastic Beanstalk behind an ALB doing OIDC (`oidc_auth.py`
-verifies the ALB-injected claims; reached directly, the app falls back to
-a manual login).
+Production is Elastic Beanstalk behind an ALB doing OIDC.
+- `oidc_auth.py` verifies the ALB-injected claims, and with `LDIS_ALB_ARN`
+  set, that this site's ALB signed them. Every ALB in a region signs with
+  the same key, so the signature alone proves nothing about whose ALB it
+  was.
+- In production (`RDS_HOSTNAME`, `LDIS_ENV=production` or `LDIS_ALB_ARN`)
+  the manual login is off, and old manual sessions are cleared.
+  `LDIS_ALLOW_MANUAL_LOGIN=1` reopens it deliberately.
+- Sessions are signed with `SECRET_KEY`, else a key derived from the
+  database password. The development default is never used there.
+- Admins see a banner for any of these left unset.
+- Switching site needs a role there (`_may_use_site`).
+- `perf/test_security.py` covers all of it, each case in its own process.
 
 ## The two engines
 
@@ -174,9 +184,26 @@ feeds it an invented site for the **Sample data** toggle.
   move the replay would have made stated. No data keeps it too.
 - **Shared spare** (`_shared_contention`). Standards drawing on one
   department the same day can ask for more than it has spare. That is
-  shared pro rata, or in the order a manager gave, and reported as
-  `shared_coverage`. Verdicts are not changed; which standard gives way is
-  a decision.
+  shared pro rata, or in the order a manager gave, as `shared_coverage`.
+  A standard that covers alone but falls below the bar shared gets the
+  verdict `conflict` (`_donor_check`). The target is kept, with the
+  cheapest other source named; which standard gives way is the
+  lending-priority question. A replayed shift is keyed by its date and
+  the past day it was played against (`as_on`): a scenario plays each
+  date several times, and keyed by date alone a standard contended with
+  itself.
+- **"% of plan" counts only planned work** (`labour_mix`). Units from
+  hours with no plan once went into the numerator and nothing into the
+  denominator. `plan_cover` says what share of the hours the percentage
+  rests on.
+- **A date outside the loaded schedule is unknown**, not a day off
+  (`Prepared.calendar_span`). Cohorts stay collapsed to their base code on
+  purpose: the roster carries only the base pattern.
+- **Speed**: `Prepared` indexes each person's home key, presence by
+  department and work by process once. The replay had normalised names
+  nine million times on a cold load. The forecast table and labour mix
+  are kept with the prepared data, and the paths are built once per
+  request.
 - **Questions** (`_xt_questions`, Configuration sub-tab) cover:
   - a missing owner, a policy matching nothing, contended spare, a large
     cross-trainee rate gap, a thin standard, other seasons.
@@ -253,6 +280,14 @@ holds a Midway session.
     is only the end of a job's name ("Pack" ends "VRET - Pack") counts
     only if no other job or function uses the word. Do not loosen it: a
     wrong rename is applied everywhere.
+- **A read never shrinks what is stored** (`_replace_read_paths`). A read
+  where paths failed replaces only the paths it read; a whole day read
+  again stays whole. An empty read leaves the stored day or week as it
+  was and is logged "empty", not "complete".
+- **Trained status is never lowered on history not yet read.** A
+  downgrade waits until the window that would prove it (60/90/180 days)
+  is covered (`_held_status`); upgrades apply at once. The sync card
+  counts the held ones.
 - **FCLM keeps intraday detail for about five weeks.** Older days asked
   for as an intraday window came back empty, were logged "empty" and were
   read again every run, so history stopped at 26 October. Days past
