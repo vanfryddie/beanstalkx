@@ -11193,10 +11193,8 @@ def label_fclm_jobs(rows, vocabulary=None):
     name; the older names are renamed to the SQL's instead (see
     adopt_sql_process_names). A row that names its process explicitly — a
     CSV with a process column, or an edit in the table — keeps it."""
-    all_groups = get_process_groups()
-    groups, paths = job_groups_of(all_groups), path_groups_of(all_groups)
     for r in rows:
-        r["process"] = r.get("process") or groups.get(r["job"]) or paths.get(str(r.get("process_id") or "")) or r["job"]
+        r["process"] = r.get("process") or r["job"]
     return rows
 
 
@@ -11494,8 +11492,8 @@ def sql_rename_status():
     jobs it could be, and what was renamed already."""
     streams = get_fclm_streams_raw()
     jobs = {r["job"] for r in streams}
-    groups = get_process_groups()
-    lower = {j.lower() for j in jobs} | {g.lower() for g in groups}
+    labels = {r["process"] for r in streams if r.get("process")} - jobs
+    lower = {j.lower() for j in jobs} | {g.lower() for g in labels}
     pending = []
     for name, where in sorted(process_names_in_use().items(), key=lambda x: x[0].lower()):
         # Scenario lines keep the evaluation's lower-case key: the same name.
@@ -11507,12 +11505,7 @@ def sql_rename_status():
         log = json.loads(get_app_setting("fclm_rename_log") or "[]")
     except ValueError:
         log = []
-    paths = {}
-    for r in streams:
-        paths.setdefault(r["process_id"], r.get("process_name") or r["process_id"])
-    return {"pending": pending, "jobs": sorted(jobs), "log": log[-60:], "groups": groups,
-            "paths": sorted(paths.items(), key=lambda x: (x[1].lower(), x[0])),
-            "group_suggestions": group_suggestions(), "names": sorted(set(jobs) | set(groups), key=str.lower),
+    return {"pending": pending, "jobs": sorted(jobs), "log": log[-60:], "labels": sorted(labels, key=str.lower),
             "reapply": reapply_state()}
 
 
@@ -11586,126 +11579,19 @@ def reapply_fclm_streams(updated_by=None):
     return {"days": len(days), "weeks": len(weeks), "hours": hours.get("status")}
 
 
-# ---- Processes made of several jobs ----------------------------------------
-#
-# LDIS names are the SQL's jobs (1 Dec), but some LDIS processes are
-# several jobs: Pack Singles is SM MIX, SP - SM1 and SP - SM2 under one
-# FCLM path. Renamed to one of them, the others' hours fell out of it. A
-# group is a name of the manager's choosing for a set of jobs: every
-# stream of those jobs counts as the group, and the group's name is as
-# valid a process name as a job's.
-
-def get_process_groups():
-    """{group name: [jobs]}."""
-    try:
-        value = json.loads(get_app_setting("fclm_process_groups") or "{}")
-        return {str(k).strip(): [str(j).strip() for j in v if str(j).strip()]
-                for k, v in value.items() if str(k).strip() and isinstance(v, list)}
-    except (ValueError, AttributeError):
-        return {}
-
-
-def job_groups_of(groups):
-    return {job: name for name, jobs in groups.items() for job in jobs if not job.startswith("path:")}
-
-
-def path_groups_of(groups):
-    """{process path id: group} for the whole FCLM paths a group takes in.
-    A group's members are SQL jobs, or whole paths written "path:<id>":
-    "count Pick and Pick Support as one", without ticking every job."""
-    return {m[5:]: name for name, members in groups.items() for m in members if m.startswith("path:")}
-
-
-def group_streams(groups, streams=None):
-    """{(path id, function id): group} — every stream a group covers, by
-    path or by job; and the streams more than one group claims."""
-    streams = streams if streams is not None else get_fclm_streams_raw()
-    by_job, by_path = job_groups_of(groups), path_groups_of(groups)
-    out, clashes = {}, set()
-    for r in streams:
-        names = {by_job.get(r.get("job")), by_path.get(r["process_id"])} - {None}
-        if len(names) > 1:
-            clashes.add((r["process_id"], r["function_id"]))
-        if names:
-            out[(r["process_id"], r["function_id"])] = sorted(names)[0]
-    return out, clashes
-
-
-def job_groups():
-    """{job: group name} for every grouped job."""
-    return job_groups_of(get_process_groups())
+def stream_process_names():
+    """The processes the stream table counts streams as ("Counts as
+    process"): the SQL's jobs, and any name a manager gave several streams
+    to sum them as one."""
+    return {r["process"] for r in get_fclm_streams_raw() if r.get("process")}
 
 
 def process_names_allowed():
-    """The names a process may carry: the SQL's jobs and the groups."""
-    return sql_job_names() | set(get_process_groups())
-
-
-def group_suggestions():
-    """FCLM paths that carry several jobs and are no group yet, named as
-    the path is: the likeliest groups (Pack Singles: SM MIX, SP - SM1,
-    SP - SM2). Offered, never applied unasked."""
-    all_groups = get_process_groups()
-    grouped = set(job_groups_of(all_groups))
-    grouped_paths = set(path_groups_of(all_groups))
-    by_path = defaultdict(set)
-    names = {}
-    for r in get_fclm_streams_raw():
-        if r.get("job") and r.get("process_name"):
-            by_path[r["process_id"]].add(r["job"])
-            names[r["process_id"]] = r["process_name"]
-    # Paths named as LDIS once named a process come first: a name renamed
-    # to one of the path's jobs (Pack Singles → SM MIX), or one still in
-    # use. Every path that carries several jobs is a possible group, and
-    # all fifteen at once buried the one that mattered.
-    try:
-        renamed = {e["from"].lower() for e in json.loads(get_app_setting("fclm_rename_log") or "[]")}
-    except (ValueError, TypeError, KeyError):
-        renamed = set()
-    used = renamed | {n.lower() for n in process_names_in_use()}
-    out = []
-    for pid, jobs in by_path.items():
-        if pid in grouped_paths:
-            continue
-        free = sorted(j for j in jobs if j not in grouped)
-        if len(free) >= 2 and names[pid] not in get_process_groups():
-            out.append({"name": names[pid], "jobs": free, "used": names[pid].lower() in used})
-    return sorted(out, key=lambda g: (not g["used"], g["name"].lower()))
-
-
-def save_process_groups(groups, renamed_from=None, updated_by=None):
-    """Store the groups and point every stream of their jobs at them.
-    Stored names follow at once (a member job, or a group's old name,
-    becomes the group's name everywhere LDIS stores one); the history is
-    attributed again afterwards, in the background. Returns the renames."""
-    before = get_process_groups()
-    streams = get_fclm_streams_raw()
-    set_app_setting("fclm_process_groups", json.dumps(groups), updated_by)
-    was, _ = group_streams(before, streams)
-    now, _ = group_streams(groups, streams)
-    conn = get_db()
-    for r in streams:
-        key = (r["process_id"], r["function_id"])
-        if key in now:
-            conn.execute("UPDATE fclm_streams SET process = ? WHERE process_id = ? AND function_id = ?",
-                         (now[key], r["process_id"], r["function_id"]))
-        elif key in was:
-            # Out of its group: the stream counts as its job again.
-            conn.execute("UPDATE fclm_streams SET process = ? WHERE process_id = ? AND function_id = ?",
-                         (r["job"] or r["process"], r["process_id"], r["function_id"]))
-    conn.commit()
-    conn.close()
-    renames = {}
-    for r in streams:
-        group = now.get((r["process_id"], r["function_id"]))
-        if group and r.get("job") and r["job"] != group:
-            renames.setdefault(r["job"], group)
-    for old, new in (renamed_from or {}).items():
-        if old != new and old not in renames:
-            renames[old] = new
-    if renames:
-        rename_processes(renames, updated_by)
-    return renames
+    """The names a process may carry: the SQL's jobs, and the processes
+    the stream table counts streams as. The stream table is the one place
+    that says which FCLM streams make one process; a separate list of
+    process groups said it a second way and was removed (2 Dec)."""
+    return sql_job_names() | stream_process_names()
 
 
 def reapply_state():

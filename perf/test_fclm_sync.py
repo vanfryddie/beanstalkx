@@ -1018,19 +1018,18 @@ conn.execute("DELETE FROM associate_day WHERE employee_login LIKE ?", ("zqren%",
 conn.commit()
 conn.close()
 
-print("\n3h. A process made of several jobs")
-# Pack Singles is three jobs in the SQL under one FCLM path. Renamed to
-# one of them (SM MIX), the other two's hours fell out of it (1 Dec). A
-# group counts every stream of its jobs as one process, under its name.
+print("\n3h. Several streams counted as one process")
+# Pack Singles is three jobs in the SQL under one FCLM path. The stream
+# table is the one place that says what counts as one process: give the
+# streams the same "Counts as process" and their hours and units are
+# summed under it. A separate list of process groups said the same thing
+# a second way, and was removed (2 Dec).
 wipe()
 db.set_current_site(SITE)
 db.record_fclm_roster(roster, taken_by="test")
 db.get_fclm_streams()
 conn = db.get_db()
-conn.execute("DELETE FROM app_settings WHERE key IN (?,?)", ("fclm_process_groups", "fclm_reapply_state"))
-conn.execute("DELETE FROM xt_standards")
-conn.execute("INSERT INTO xt_standards (sort_order, scenario, std_key, label, source, target, pct_early) "
-             "VALUES (?,?,?,?,?,?,?)", (1, "general", "zq-sm", "Pack Multis to SM MIX", "Pack Multis", "SM MIX", 2))
+conn.execute("DELETE FROM app_settings WHERE key = ?", ("fclm_reapply_state",))
 conn.commit()
 conn.close()
 SM = {r["job"]: r for r in db.get_fclm_streams_raw() if r["job"] in ("SM MIX", "SP - SM1", "SP - SM2")}
@@ -1041,90 +1040,39 @@ sm_rows = [{"employee_id": emp, "process_id": r["process_id"], "function_id": r[
             "function_name": r["function_name"], "paid_hours": h, "units": 100 * h}
            for r, h in zip(SM.values(), (1.0, 2.0, 3.0))]
 db.record_fclm_day(DAY4, sm_rows, [], [], taken_by="test")
-check("ungrouped, each job is its own process", {"SM MIX", "SP - SM1", "SP - SM2"} <= set(day_processes(DAY4)),
+check("as the SQL maps them, each job is its own process", {"SM MIX", "SP - SM1", "SP - SM2"} <= set(day_processes(DAY4)),
       day_processes(DAY4))
-db.set_app_setting("fclm_rename_log", json.dumps([{"from": "Pack Singles", "to": "SM MIX", "at": "2026-12-01", "by": "t"}]),
-                   "test")
-status = db.sql_rename_status()
-offer = next((g for g in status["group_suggestions"] if set(g["jobs"]) >= set(SM)), None)
-check("the path that carries several jobs is offered as a group, under the path's name",
-      offer is not None and offer["name"] == "Pack Singles", status["group_suggestions"][:3])
-check("and a path named as LDIS once named a process comes first; the rest wait behind a fold",
-      status["group_suggestions"][0] is offer and offer["used"]
-      and any(not g["used"] for g in status["group_suggestions"]), [(g["name"], g["used"]) for g in status["group_suggestions"][:4]])
+
+
+def stream_form(process_for):
+    streams = db.get_fclm_streams()
+    form = {"stream_rows": str(len(streams))}
+    for i, row in enumerate(streams):
+        form.update({f"pid_{i}": row["process_id"], f"fid_{i}": row["function_id"], f"job_{i}": row["job"],
+                     f"process_{i}": process_for(row), f"pname_{i}": row["process_name"] or "",
+                     f"fname_{i}": row["function_name"] or ""})
+    return form
 
 
 gc = client()
-idx = status["group_suggestions"].index(offer) if offer else 0
-form = {"group_rows": str(len(status["group_suggestions"]) + 1),
-        f"gname_{idx}": "Pack Singles", f"gsuggest_{idx}": "1", f"gadd_{idx}": "1"}
-data = list(form.items()) + [(f"gjobs_{idx}", j) for j in SM]
-for k, g in enumerate(status["group_suggestions"]):
-    if k != idx:
-        data += [(f"gname_{k}", g["name"]), (f"gsuggest_{k}", "1")] + [(f"gjobs_{k}", j) for j in g["jobs"]]
-t0 = time.time()
-r = gc.post("/fclm/groups", data=MultiDict(data), follow_redirects=True)
-answered = time.time() - t0
+gc.post("/fclm/streams", data=stream_form(lambda row: "Pack Singles" if row["job"] in SM else row["process"]))
 state = wait_reapply()
-check("saving answers at once; the history is attributed again in the background",
-      "being attributed again in the background" in r.get_data(as_text=True) and state.get("state") == "done",
-      (round(answered, 2), state))
-check("the group is stored, and only the suggestion that was ticked",
-      db.get_process_groups() == {"Pack Singles": sorted(SM)}, db.get_process_groups())
-check("every stream of its jobs counts as the group", all(db.fclm_stream_map()[(r["process_id"], r["function_id"])]
-                                                          == "Pack Singles" for r in SM.values()))
 got = day_processes(DAY4)
-check("and the stored day has one process with all three jobs' hours",
-      "Pack Singles" in got and abs(got["Pack Singles"][0] - 6.0) < 1e-6
-      and not {"SM MIX", "SP - SM1", "SP - SM2"} & set(got), got)
-conn = db.get_db()
-target = conn.execute("SELECT target FROM xt_standards").fetchone()["target"]
-conn.close()
-check("a standard renamed to one of its jobs carries the group's name now", target == "Pack Singles", target)
-check("the group's name is a valid process name: nothing asks to rename it",
-      not any(p["name"] == "Pack Singles" for p in db.sql_rename_status()["pending"]))
+check("given one name in the stream table, their hours and units are summed under it, history included",
+      state.get("state") == "done" and got.get("Pack Singles") == (6.0, 600.0)
+      and not {"SM MIX", "SP - SM1", "SP - SM2"} & set(got), (state, got))
+status = db.sql_rename_status()
+check("and that name is a valid process name: nothing asks to rename it, and it can be chosen in a rename",
+      "Pack Singles" in db.process_names_allowed() and "Pack Singles" in status["labels"]
+      and not any(p["name"] == "Pack Singles" for p in status["pending"]))
 html = gc.get("/ld-management/settings?tab=data").get_data(as_text=True)
-check("the card shows the group and when the history was last attributed",
-      'value="Pack Singles"' in html and "Stored history last attributed again" in html)
-bad = gc.post("/fclm/groups", data=MultiDict([("group_rows", "2"), ("gname_0", "Pack Singles"), ("gorig_0", "Pack Singles")]
-              + [("gjobs_0", j) for j in SM] + [("gname_1", "Other"), ("gjobs_1", "SM MIX"), ("gjobs_1", "RSP - AR Pick")]),
-              follow_redirects=True).get_data(as_text=True)
-check("a job in two groups is refused, and nothing is saved",
-      "SM MIX is in both Pack Singles and Other" in bad and db.get_process_groups() == {"Pack Singles": sorted(SM)})
-bad = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Solo"), ("gjobs_0", "SM MIX")]),
-              follow_redirects=True).get_data(as_text=True)
-check("so is a group of one job", "needs at least two jobs" in bad)
-bad = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "RSP - AR Pick"), ("gjobs_0", "SM MIX"),
-                                    ("gjobs_0", "SP - SM1")]), follow_redirects=True).get_data(as_text=True)
-check("and a group named as another job", "already the name of another job" in bad)
-# A whole FCLM path as a member: "count these FCLM processes as one",
-# without ticking each of its jobs.
-pid_sm = next(iter(SM.values()))["process_id"]
-bad = gc.post("/fclm/groups", data=MultiDict([("group_rows", "2"), ("gname_0", "Pack Singles"), ("gorig_0", "Pack Singles")]
-              + [("gjobs_0", j) for j in SM] + [("gname_1", "Singles Path"), ("gjobs_1", f"path:{pid_sm}")]),
-              follow_redirects=True).get_data(as_text=True)
-check("a path whose streams another group already counts is refused",
-      "would count in two groups" in bad and db.get_process_groups() == {"Pack Singles": sorted(SM)})
-r = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Singles Path"), ("gorig_0", "Pack Singles"),
-                                            ("gjobs_0", f"path:{pid_sm}")]), follow_redirects=True)
+check("there is no separate groups form any more", 'id="fclm-groups"' not in html
+      and gc.post("/fclm/groups", data={}).status_code == 404)
+gc.post("/fclm/streams", data=stream_form(lambda row: row["job"] if row["job"] in SM else row["process"]))
 wait_reapply()
 got = day_processes(DAY4)
-check("a group of a whole FCLM path counts every stream on it, hours and units summed",
-      db.get_process_groups() == {"Singles Path": [f"path:{pid_sm}"]}
-      and all(db.fclm_stream_map()[(x["process_id"], x["function_id"])] == "Singles Path"
-              for x in db.get_fclm_streams_raw() if x["process_id"] == pid_sm)
-      and got.get("Singles Path") == (6.0, 600.0), (db.get_process_groups(), got))
-html = gc.get("/ld-management/settings?tab=data").get_data(as_text=True)
-check("and the card names the path, not its id alone", "(whole FCLM path " + pid_sm + ")" in html)
-r = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Singles Path"), ("gorig_0", "Singles Path"),
-                                            ("gremove_0", "1"), ("gjobs_0", f"path:{pid_sm}")]), follow_redirects=True)
-wait_reapply()
-r = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Pack Singles"),
-                                  ("gremove_0", "1")] + [("gjobs_0", j) for j in SM]), follow_redirects=True)
-wait_reapply()
-got = day_processes(DAY4)
-check("removed, each job counts as itself again, history included",
-      not db.get_process_groups() and {"SM MIX", "SP - SM1", "SP - SM2"} <= set(got) and "Pack Singles" not in got, got)
+check("set back to their jobs, each counts as itself again", {"SM MIX", "SP - SM1", "SP - SM2"} <= set(got)
+      and "Pack Singles" not in got, got)
 # Two saves while a run is going: one more run after it, never a second
 # run beside it, which could finish last with the old map.
 runs = []
@@ -1150,8 +1098,7 @@ check("saves during a run queue one more run on the same thread, never a second 
       t1 is t2 is t3 and len(runs) == 2 and db.reapply_state().get("state") == "done", (len(runs), db.reapply_state()))
 conn = db.get_db()
 conn.execute("DELETE FROM xt_standards")
-conn.execute("DELETE FROM app_settings WHERE key IN (?,?,?)", ("fclm_process_groups", "fclm_reapply_state",
-                                                              "fclm_rename_log"))
+conn.execute("DELETE FROM app_settings WHERE key IN (?,?)", ("fclm_reapply_state", "fclm_rename_log"))
 conn.commit()
 conn.close()
 wipe()

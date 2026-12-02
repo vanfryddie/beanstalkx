@@ -350,17 +350,18 @@ holds a Midway session.
     stored volume and owner answers. A name that is several jobs (Pack
     Singles is four) or none waits for a manager's choice on Data Upload
     (`/fclm/rename`, one save).
-  - **A process can be several jobs** (`fclm_process_groups`: Pack Singles
-    is SM MIX, SP - SM1 and SP - SM2), or whole FCLM paths (members
-    written `path:<id>`). Every stream of a group's jobs or paths counts
-    as the group, hours and units summed (`group_streams`; a stream two
-    groups claim is refused), and its name is as valid as a job's
-    (`process_names_allowed`). Saving renames stored names at once and
-    re-attributes history in the background (`reapply_fclm_streams_async`,
-    also used by the stream-map save): a season took about twenty
-    seconds locally, too close to the minute on RDS. The thread sets its
-    own site and uses pooled connections outside any request scope;
-    `reapply_state` shows running / done / failed / interrupted.
+  - **Several streams make one process through the stream table alone**:
+    give them the same "Counts as process" and their hours and units are
+    summed under it (Pack Singles = SM MIX, SP - SM1, SP - SM2). Such a
+    name is as valid as a job's (`process_names_allowed`). A separate
+    process-groups form said the same thing a second way and was removed
+    at the site's request (2 Dec); its stored setting is read by nothing.
+    Saving the map re-attributes history in the background
+    (`reapply_fclm_streams_async`): a season took about twenty seconds
+    locally, too close to the minute on RDS. The thread sets its own site
+    and uses pooled connections outside any request scope; a save during
+    a run queues one more; `reapply_state` shows running / done / failed /
+    interrupted on the streams card.
   - `suggest_sql_job` renames on its own only when certain. A name that
     is only the end of a job's name ("Pack" ends "VRET - Pack") counts
     only if no other job or function uses the word. Do not loosen it: a
