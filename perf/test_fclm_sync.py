@@ -177,17 +177,23 @@ def wipe(keep_map_off=None):
     conn.commit()
     conn.close()
     if MAP_OFF:
-        db.set_app_setting("fclm_streams_seeded", "1", "test")
-        db.set_app_setting("fclm_sql_names", "test", "test")
+        small_map()
+
+
+def small_map():
+    # Sections 2 to 3d run on a small hand-built map rather than the site's:
+    # the two stow functions the fixture carries, each counted as itself.
+    # Only the map counts hours (2 Dec), so a function outside it, like
+    # the Mystery Function below, is left out and reported.
+    db.save_fclm_streams([{"process_id": "1003016", "function_id": fid, "process_name": "Each StP",
+                           "function_name": name, "job": name, "process": name}
+                          for fid, name in (("4300034958", "Stow Each Nike"), ("4300035072", "Stow Each Nike Light"))],
+                         "test")
+    db.set_app_setting("fclm_sql_names", "test", "test")
 
 
 MAP_OFF = True
 wipe()
-# Sections 2 to 3d test attribution by function name against a hand-built
-# vocabulary, so they run with no stream map: marked seeded and adopted,
-# the map stays empty. Sections 3e and 3f test the map itself.
-db.set_app_setting("fclm_streams_seeded", "1", "test")
-db.set_app_setting("fclm_sql_names", "test", "test")
 # Hours on Function: who belongs where, and the process vocabulary.
 conn = db.get_db()
 for login, dept, fn in (("zqanna", "Pack Singles", "Stow Each Nike"), ("zqbert", "RSP", "Stow Each Nike"),
@@ -244,17 +250,19 @@ assoc = [dict(x) for x in conn.execute("SELECT * FROM associate_day WHERE work_d
 pvol = [dict(x) for x in conn.execute("SELECT * FROM process_volume WHERE work_date = ?", (DAY,)).fetchall()]
 conn.close()
 check("the day is stored complete", result["status"] == "complete", result)
-check("every known person's work is an associate-day row under their login",
-      {a["employee_login"] for a in assoc} == {"zqanna", "zqbert", "zqcara", "zqdan", "zqeve", "zqfinn"},
+check("every known person's work on a mapped stream is an associate-day row under their login",
+      {a["employee_login"] for a in assoc} == {"zqanna", "zqbert", "zqcara", "zqdan", "zqeve"},
       {a["employee_login"] for a in assoc})
 check("an FCLM id nobody can name is counted and left out, not guessed", result["unresolved_ids"] == 1)
 check("each person sits on their own shift, from their shift pattern",
       {(a["employee_login"], a["shift"]) for a in assoc} >= {("zqanna", "early"), ("zqbert", "late"), ("zqcara", "night")})
 check("FCLM function names land on the Hours on Function processes",
       {a["process"] for a in assoc} >= {"Stow Each Nike", "Stow Each Nike Light"})
-check("an FCLM function with no process is kept under its own name and reported",
-      any(a["process"] == "Mystery Function" for a in assoc)
-      and any(x.startswith("Mystery Function") for x in result["unmapped_functions"]), result["unmapped_functions"])
+check("an FCLM function the map does not have is left out of every page, kept, and reported",
+      not any(a["process"] == "Mystery Function" for a in assoc)
+      and not any(v["process"] == "Mystery Function" for v in pvol)
+      and any(x.startswith("Mystery Function") for x in result["unmapped_functions"])
+      and any(u["function_name"] == "Mystery Function" for u in db.fclm_unmapped_streams()), result["unmapped_functions"])
 cara = sum(a["hours"] for a in assoc if a["employee_login"] == "zqcara")
 want_cara = sum(w["hours"] for w in want if w["employee_id"] == "900000003")
 check("hours are carried exactly", abs(cara - want_cara) < 0.02, (cara, want_cara))
@@ -775,8 +783,8 @@ pick = smap[("1003001", "4300000184")]
 check("a day is attributed stream by stream: the two Pick streams add up, the two Scan Packages stay apart",
       got.get(pick) == (3.0, 300.0) and got.get(smap[("1002985", "4300000109")]) == (3.0, 300.0)
       and got.get(smap[("1003059", "4300000109")]) == (2.0, 100.0), got)
-check("a stream the map does not have counts under its own name, and is listed to be mapped",
-      "Brand New Thing" in got and any(u["function_id"] == "4399999999" for u in db.fclm_unmapped_streams())
+check("a stream the map does not have is left out of every page, and listed to be mapped",
+      "Brand New Thing" not in got and any(u["function_id"] == "4399999999" for u in db.fclm_unmapped_streams())
       and res["by_stream"] == 4, res)
 # Rows read before the reader sent function ids are stored with the
 # function's name in the id's place. Matched by id alone they missed the
@@ -813,8 +821,39 @@ for i, row in enumerate(streams):
 c.post("/fclm/streams", data=form)
 wait_reapply()
 got = day_processes(DAY3)
-check("edited in the table and saved once: a stream moved to its own process, one removed, history redone",
-      got.get("Pick Multiflow") == (2.0, 210.0) and got.get(pick) == (1.0, 90.0) and "Brand New Thing" in got, got)
+check("edited in the table and saved once: a stream moved to its own process, one removed and left out, history redone",
+      got.get("Pick Multiflow") == (2.0, 210.0) and got.get(pick) == (1.0, 90.0) and "Brand New Thing" not in got
+      and "New - Thing" not in got, got)
+# Every stream FCLM gave is listed in the table; one with no process is
+# left out of every page until it is given one there, history included.
+DAY6 = (date.today() - timedelta(days=7)).isoformat()
+db.record_fclm_day(DAY6, [{"employee_id": emp, "process_id": "1002976", "function_name": "Odd Legacy Thing",
+                           "paid_hours": 2.5, "units": 50}], ppr_items, [], taken_by="test")
+html = c.get("/ld-management/settings?tab=data").get_data(as_text=True)
+check("streams read but not mapped are listed in the stream table, marked, with their hours",
+      html.count('data-status="unmapped"') >= 2 and 'value="4399999999"' in html and "Odd Legacy Thing" in html
+      and "read without a function id" in html and "not mapped · left out" in html)
+check("with a search box for each column and a mapped / not mapped filter",
+      all(f'data-col="{k}"' in html for k in range(4)) and 'value="unmapped">Not mapped' in html)
+check("and the unmapped day's hours are in no page yet", "Odd Legacy Thing" not in day_processes(DAY6))
+streams = db.get_fclm_streams()
+form = {"stream_rows": str(len(streams) + 2)}
+for i, row in enumerate(streams):
+    form.update({f"pid_{i}": row["process_id"], f"fid_{i}": row["function_id"], f"job_{i}": row["job"],
+                 f"process_{i}": row["process"], f"pname_{i}": row["process_name"] or "",
+                 f"fname_{i}": row["function_name"] or ""})
+k = len(streams)
+form.update({f"pid_{k}": "1002976", f"fid_{k}": "odd legacy thing", f"um_{k}": "1", f"process_{k}": "RSP - Stow",
+             f"fname_{k}": "Odd Legacy Thing",
+             f"pid_{k + 1}": "1999999", f"fid_{k + 1}": "4399999999", f"um_{k + 1}": "1", f"process_{k + 1}": ""})
+r = c.post("/fclm/streams", data=form, follow_redirects=True)
+wait_reapply()
+check("given a process in the table, an unmapped stream counts from then on, its stored history included",
+      "Stream map saved" in r.get_data(as_text=True) and day_processes(DAY6).get("RSP - Stow") == (2.5, 50.0),
+      day_processes(DAY6))
+check("one left empty is skipped, not refused, and stays unmapped",
+      any(u["function_id"] == "4399999999" for u in db.fclm_unmapped_streams())
+      and not any(u["function_name"] == "Odd Legacy Thing" for u in db.fclm_unmapped_streams()))
 before = len(db.get_fclm_streams())
 r = c.post("/fclm/streams", data={"stream_rows": "1", "pid_0": "abc", "fid_0": "1", "process_0": "X"}, follow_redirects=True)
 check("a row without numeric ids is refused, and nothing is changed",
@@ -1106,6 +1145,12 @@ wipe()
 print("\n4. The whole loop, in a browser")
 wipe()
 db.set_current_site(SITE)
+# The fixture's stow streams, on top of the site's map: only mapped streams
+# are counted (2 Dec), and the seed map does not cover the Each StP path.
+db.save_fclm_streams(db.get_fclm_streams() + [
+    {"process_id": "1003016", "function_id": fid, "process_name": "Each StP", "function_name": name,
+     "job": name, "process": name}
+    for fid, name in (("4300034958", "Stow Each Nike"), ("4300035072", "Stow Each Nike Light"))], "test")
 # The run must cross the intraday edge, so the script is seen asking for
 # both kinds of day: the edge at 7 days back, and the four newest days
 # already stored, puts the six due days at 5–10 days back.

@@ -331,9 +331,18 @@ holds a Midway session.
     before the reader sent ids store the name in the id's place). Two
     older name-only maps stood behind it and still carried names like
     "Stow Each Nike", so rows the map missed by id went to processes no
-    standard used and people looked untrained (2 Dec). A row the map does
-    not cover keeps FCLM's function name and is listed as unmapped. A
-    name the map gives two processes under one path matches neither.
+    standard used and people looked untrained (2 Dec). A row with no path
+    matches on a function name that means one process across the map. A
+    name the map gives two processes matches neither.
+  - **An unmapped stream is counted nowhere** (2 Dec, the site's call):
+    not in associate day, process day or week, so in no page and not in
+    trained status. Its rows stay in `fclm_stream_rows`; mapping it later
+    brings its history in. The stream table lists every stream FCLM has
+    given (`fclm_unmapped_streams`, all history), unmapped ones with an
+    empty process; one left empty is skipped on save, one given a process
+    is mapped — by its function name where it was read without an id.
+    The table has a search box per column and a mapped / not mapped
+    filter; hidden rows are still in the form, so a save keeps the map.
   - The sync reads every path the map names (`fclm_read_processes`). The
     built-in list had none of the Ship Dock paths, so those standards
     showed no volume.

@@ -9037,7 +9037,14 @@ def fclm_streams_save():
             process = (f.get(f"process_{i}") or "").strip()[:120]
             if f.get(f"remove_{i}") or not (pid or fid or process):
                 continue
-            if not (pid.isdigit() and fid.isdigit() and process):
+            # A stream FCLM gave that the map lacks is listed with the rest;
+            # left without a process, it stays out of every page. One read
+            # before the reader sent ids carries its function name for an
+            # id, and is mapped by that, as the stored rows are keyed.
+            unmapped = bool(f.get(f"um_{i}"))
+            if unmapped and not process:
+                continue
+            if not (pid.isdigit() and (fid.isdigit() or (unmapped and fid)) and process):
                 problems.append(f"row {i + 1} needs a process path id, a function id and a process")
                 continue
             rows.append({"process_id": pid, "function_id": fid, "process": process,

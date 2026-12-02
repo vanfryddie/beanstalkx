@@ -52,7 +52,7 @@
   <summary><strong>FCLM streams → processes</strong>
     <span class="xi-dim">{{ rows | length }} streams in {{ rows | map(attribute='process') | unique | list | length }} processes,
       from {{ rows | map(attribute='process_id') | unique | list | length }} process paths{% if fclm_unmapped %} ·
-      <span class="fsync-warn">{{ fclm_unmapped | length }} recent stream{{ 's' if fclm_unmapped | length != 1 }} not mapped</span>{% endif %}</span></summary>
+      <span class="fsync-warn">{{ fclm_unmapped | length }} stream{{ 's' if fclm_unmapped | length != 1 }} read from FCLM not mapped, left out</span>{% endif %}</span></summary>
   {% set rs = (fclm_rename or {}).reapply or {} %}
   {% if rs.state == 'running' %}<p class="fsync-note-live">Attributing the stored FCLM history again with the saved map,
     in the background (started {{ (rs.started or '')[11:16] }} UTC). Pages show the old attribution until it finishes.</p>
@@ -62,24 +62,31 @@
   {% elif rs.state == 'done' %}<p class="xi-dim">Stored history last attributed again {{ (rs.finished or '')[:16] | replace('T', ' ') }} UTC:
     {{ rs.days }} day(s), {{ rs.weeks }} week(s).</p>{% endif %}
   <p class="xi-note">FCLM books hours to a process path and a function within it. Each row says which LDIS process
-    those hours count as; several rows can feed one process. The sync reads every process path named here.
-    Saving attributes all stored FCLM history again with the new map and rebuilds trained status — no re-read needed
-    for days read since streams were stored.</p>
-  {% if fclm_unmapped %}
-  <p class="fsync-warn">Read in the last five weeks but not mapped (counted under their own function name until they are):
-    {% for u in fclm_unmapped[:8] %}{{ u.function_name }} [{{ u.process_id }}/{{ u.function_id }}] {{ u.hours | round | int }} h{{ '; ' if not loop.last }}{% endfor %}{{ '…' if fclm_unmapped | length > 8 }}</p>
-  {% endif %}
+    those hours count as; give several rows the same name to sum them as one process. Every stream FCLM has given is
+    listed: one with no process is not mapped, and its hours are left out of every page until it is — they are kept,
+    so mapping it later brings its history in. The sync reads every process path named here. Saving attributes all
+    stored FCLM history again and rebuilds trained status, in the background.</p>
   <form method="POST" action="{{ url_for('fclm_streams_save') }}" class="fsync-streams-form">
-    <input type="hidden" name="stream_rows" value="{{ rows | length + 3 }}">
+    {% set un = fclm_unmapped or [] %}
+    {% set nmap = rows | length %}
+    <input type="hidden" name="stream_rows" value="{{ nmap + un | length + 3 }}">
     <datalist id="fclm-processes">{% for p in rows | map(attribute='process') | unique | sort %}<option value="{{ p }}">{% endfor %}</datalist>
-    <div class="dash-table-scroll">
+    <div class="fsync-search" role="search">
+      <label><span>Process path</span><input type="search" data-col="0" placeholder="id or name"></label>
+      <label><span>Function</span><input type="search" data-col="1" placeholder="id or name"></label>
+      <label><span>Job</span><input type="search" data-col="2" placeholder="job"></label>
+      <label><span>Counts as</span><input type="search" data-col="3" placeholder="process"></label>
+      <label><span>Show</span><select data-status>
+        <option value="">All streams</option><option value="mapped">Mapped</option><option value="unmapped">Not mapped</option></select></label>
+      <span class="xi-dim fsync-search-count" aria-live="polite"></span>
+    </div>
+    <div class="dash-table-scroll fsync-table-scroll">
       <table class="xm-table fsync-stream-table">
         <thead><tr><th scope="col">Process path</th><th scope="col">Function</th><th scope="col">Job (source)</th>
           <th scope="col">Counts as process (the SQL's job unless changed)</th><th scope="col">Remove</th></tr></thead>
         <tbody>
-          {% for i in range(rows | length + 3) %}
-          {% set r = rows[i] if i < rows | length else none %}
-          <tr class="{{ 'is-new' if not r }}">
+          {% for i in range(nmap) %}{% set r = rows[i] %}
+          <tr data-status="mapped">
             <td><input type="text" name="pid_{{ i }}" value="{{ r.process_id if r else '' }}" inputmode="numeric" size="10" aria-label="Process path id" placeholder="{{ 'path id' if not r }}">
               <input type="hidden" name="pname_{{ i }}" value="{{ r.process_name if r else '' }}">
               <span class="xi-dim">{{ r.process_name if r else '' }}</span></td>
@@ -92,11 +99,74 @@
             <td>{% if r %}<label class="xs-check"><input type="checkbox" name="remove_{{ i }}" value="1"> remove</label>{% endif %}</td>
           </tr>
           {% endfor %}
+          {% for u in un %}{% set i = nmap + loop.index0 %}
+          <tr data-status="unmapped" class="is-unmapped">
+            <td><input type="text" name="pid_{{ i }}" value="{{ u.process_id }}" size="10" aria-label="Process path id" readonly>
+              <input type="hidden" name="pname_{{ i }}" value="{{ u.process_name }}"><input type="hidden" name="um_{{ i }}" value="1">
+              <span class="xi-dim">{{ u.process_name }}</span></td>
+            <td><input type="text" name="fid_{{ i }}" value="{{ u.function_id }}" size="12" aria-label="Function id" readonly>
+              <input type="hidden" name="fname_{{ i }}" value="{{ u.function_name or '' }}">
+              <span class="xi-dim">{{ u.function_name }}{% if u.legacy %} · read without a function id{% endif %}</span></td>
+            <td><input type="text" name="job_{{ i }}" value="" aria-label="Job" placeholder="—"></td>
+            <td><input type="text" name="process_{{ i }}" value="" list="fclm-processes" aria-label="LDIS process"
+                       placeholder="not mapped · left out">
+              <span class="xi-dim">{{ '{:,.0f}'.format(u.hours or 0) }} h read, last {{ u.last_day }}</span></td>
+            <td></td>
+          </tr>
+          {% endfor %}
+          {% for k in range(3) %}{% set i = nmap + un | length + k %}{% set r = none %}
+          <tr class="is-new" data-status="new">
+            <td><input type="text" name="pid_{{ i }}" value="" inputmode="numeric" size="10" aria-label="Process path id" placeholder="path id">
+              <input type="hidden" name="pname_{{ i }}" value=""></td>
+            <td><input type="text" name="fid_{{ i }}" value="" inputmode="numeric" size="12" aria-label="Function id" placeholder="function id">
+              <input type="hidden" name="fname_{{ i }}" value=""></td>
+            <td><input type="text" name="job_{{ i }}" value="" aria-label="Job"></td>
+            <td><input type="text" name="process_{{ i }}" value="" list="fclm-processes" aria-label="LDIS process"></td>
+            <td></td>
+          </tr>
+          {% endfor %}
         </tbody>
       </table>
     </div>
     <div class="xc-actions"><button class="btn btn-gold btn-sm" type="submit">Save the map</button></div>
   </form>
+  <script>
+  (function () {
+    // Filter the stream table by any column, as typed; rows hidden by a
+    // filter are still in the form, so a save keeps the whole map.
+    var box = document.querySelector('#fclm-streams .fsync-search');
+    if (!box) { return; }
+    var rows = Array.prototype.slice.call(document.querySelectorAll('#fclm-streams .fsync-stream-table tbody tr'));
+    var inputs = box.querySelectorAll('input[data-col]');
+    var status = box.querySelector('select[data-status]');
+    var count = box.querySelector('.fsync-search-count');
+    function cellText(row, col) {
+      var cell = row.children[col];
+      if (!cell) { return ''; }
+      var parts = [cell.textContent];
+      cell.querySelectorAll('input').forEach(function (i) { if (i.type !== 'checkbox') { parts.push(i.value); } });
+      return parts.join(' ').toLowerCase();
+    }
+    function apply() {
+      var wanted = [];
+      inputs.forEach(function (i) { var v = i.value.trim().toLowerCase(); if (v) { wanted.push([+i.getAttribute('data-col'), v]); } });
+      var only = status.value, shown = 0, total = 0;
+      rows.forEach(function (row) {
+        var kind = row.getAttribute('data-status');
+        if (kind === 'new') { row.hidden = !!(wanted.length || only); return; }
+        total += 1;
+        var ok = (!only || kind === only) && wanted.every(function (w) { return cellText(row, w[0]).indexOf(w[1]) >= 0; });
+        row.hidden = !ok;
+        if (ok) { shown += 1; }
+      });
+      count.textContent = (wanted.length || only) ? shown + ' of ' + total + ' streams' : '';
+    }
+    inputs.forEach(function (i) { i.addEventListener('input', apply); });
+    status.addEventListener('change', apply);
+    // Enter in a search box filters; it must not save the map.
+    box.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); } });
+  })();
+  </script>
   <form method="POST" action="{{ url_for('fclm_streams_save') }}" enctype="multipart/form-data" class="fsync-streams-form">
     <label class="xs-wide">Or paste a mapping — a CSV with process_id, function_id and job (or process) columns, or the labour tool's SQL
       <textarea name="paste" rows="3" placeholder="process_id,process_name,function_id,function_name,job"></textarea></label>

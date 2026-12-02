@@ -11519,14 +11519,20 @@ def fclm_stream_names():
     rows stored without a function id. A name the map gives to two
     processes under one path matches neither: a guess there would put
     hours under the wrong process everywhere they are read."""
-    seen = {}
+    seen, anywhere = {}, {}
     for r in get_fclm_streams():
         name = (r.get("function_name") or "").strip().lower()
         if not name:
             continue
         key = (r["process_id"], name)
         seen[key] = r["process"] if seen.get(key, r["process"]) == r["process"] else None
-    return {k: v for k, v in seen.items() if v}
+        anywhere[name] = r["process"] if anywhere.get(name, r["process"]) == r["process"] else None
+    # A row with no process path at all (an older reader's) is matched by
+    # its function name alone, where that name means one process across
+    # the whole map, and by nothing where it means several.
+    out = {k: v for k, v in seen.items() if v}
+    out.update({("", name): v for name, v in anywhere.items() if v})
+    return out
 
 
 def fclm_read_processes():
@@ -11543,20 +11549,28 @@ def fclm_read_processes():
     return processes
 
 
-def fclm_unmapped_streams(days=35):
-    """Streams read recently that the map does not cover, with the hours
-    on them: what the stream table is missing, largest first."""
-    since = (date.today() - timedelta(days=days)).isoformat()
-    mapped = set(fclm_stream_map())
+def fclm_unmapped_streams(days=None):
+    """Every stream FCLM has given that the map does not cover, with its
+    process path's name, the hours on it and the last day it was worked:
+    the rows the stream table lists below the mapped ones, to be mapped
+    or left out. Their hours are kept, never counted (see
+    _fclm_process_for), so mapping one later brings its history in."""
     conn = get_db()
-    rows = conn.execute("SELECT process_id, function_id, function_name, SUM(hours) AS hours FROM fclm_stream_rows "
-                        "WHERE span = 'day' AND period >= ? GROUP BY process_id, function_id, function_name",
-                        (since,)).fetchall()
+    sql = ("SELECT process_id, function_id, MAX(function_name) AS function_name, SUM(hours) AS hours, "
+           "MAX(period) AS last_day FROM fclm_stream_rows WHERE span = 'day'")
+    params = []
+    if days:
+        sql += " AND period >= ?"
+        params.append((date.today() - timedelta(days=days)).isoformat())
+    rows = conn.execute(sql + " GROUP BY process_id, function_id", params).fetchall()
     conn.close()
-    by_name = fclm_stream_names()
-    out = [dict(r) for r in rows if r["process_id"] and (r["process_id"], r["function_id"]) not in mapped
+    mapped, by_name = set(fclm_stream_map()), fclm_stream_names()
+    paths = {str(p["process_id"]).lstrip("0"): p.get("label") for p in fclm_read_processes()}
+    paths.update({r["process_id"]: r.get("process_name") for r in get_fclm_streams() if r.get("process_name")})
+    out = [dict(r, process_name=paths.get(r["process_id"]) or "", legacy=not str(r["function_id"]).isdigit())
+           for r in rows if r["process_id"] and (r["process_id"], r["function_id"]) not in mapped
            and (r["process_id"], (r["function_name"] or "").strip().lower()) not in by_name]
-    return sorted(out, key=lambda r: -(r["hours"] or 0))[:40]
+    return sorted(out, key=lambda r: -(r["hours"] or 0))
 
 
 def reapply_fclm_streams(updated_by=None):
@@ -12129,9 +12143,9 @@ def _fclm_process_for(pid, fid, function, streams, by_name):
     streams. They still carried names like "Stow Each Nike", so every row
     the map missed by id went to a process no standard named, and the
     people on it looked untrained (2 Dec: 1,670 hours of Stow Each Nike
-    in five weeks). A row the map does not cover keeps FCLM's own function
-    name and is listed on Data Upload to be mapped. Returns (process,
-    matched_by)."""
+    in five weeks). A row the map does not cover is counted nowhere until
+    it is mapped; the stream table on Data Upload lists it. Returns
+    (process, matched_by), matched_by None for an unmapped row."""
     hit = streams.get((pid, fid))
     if hit:
         return hit, "stream"
@@ -12212,8 +12226,13 @@ def _derive_fclm_day(day, taken_by=None, ctx=None):
         process, how = _fclm_process_for(r["process_id"], r["function_id"], r["function_name"],
                                          streams, by_name)
         if how is None:
+            # Not in the map: kept as read, counted nowhere. An unmapped
+            # stream once went into every page under its function name, as
+            # a process nobody had chosen; the site wants a stream in the
+            # overviews only once it is mapped (2 Dec).
             label = f"{r['function_name']} [{r['process_id']}/{r['function_id']}]"
             unmapped[label] = unmapped.get(label, 0) + 1
+            continue
         elif how == "stream":
             by_stream += 1
         if r["process_id"]:
@@ -12817,8 +12836,10 @@ def _derive_fclm_week(week_start, ctx=None):
     raw = conn.execute("SELECT * FROM fclm_stream_rows WHERE span = 'week' AND period = ?", (week_start,)).fetchall()
     totals = defaultdict(lambda: [0.0, 0.0])
     for r in raw:
-        process, _how = _fclm_process_for(r["process_id"], r["function_id"], r["function_name"],
-                                          streams, by_name)
+        process, how = _fclm_process_for(r["process_id"], r["function_id"], r["function_name"],
+                                         streams, by_name)
+        if how is None:
+            continue                     # unmapped: kept as read, counted nowhere
         totals[(r["employee_login"], process)][0] += r["units"] or 0.0
         totals[(r["employee_login"], process)][1] += r["hours"] or 0.0
     now = _now()
