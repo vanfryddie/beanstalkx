@@ -5,9 +5,13 @@
 {% if v.path_overview %}
 <section class="xs-card xs-ov" id="xs-overview">
   <h3>Standards path overview</h3>
+  {% if v.history is defined %}
+  <p class="xs-sub">Current qualifications and targets for each configured path. Select a shift to see its recommendation and evidence.</p>
+  {% else %}
   <p class="xs-sub">Every path on the Cross-Training Standards tab, trained now against target, with the recommended
     target in <span class="xs-rec-key">blue</span>: the AI's, checked against the replay of past shifts (the replay's
     own answer is under it). Click a recommendation for the full argument and evidence.</p>
+  {% endif %}
   {% for group in v.path_overview %}
   <h4 class="xs-ov-group">{{ group.title }}</h4>
   <div class="xs-ov-list">
@@ -22,8 +26,13 @@
           <span class="xs-ov-sh">{{ sh | capitalize }}</span>
           {% if x %}
           <span class="xs-ov-now"><b>{{ x.trained }}</b> trained · target {{ x.target }}</span>
-          {% if x.cell_id %}
-          <a class="xs-rec {{ 'is-changed' if x.changed }}" href="{{ url_for('xt_standard_detail', cell=x.cell_id, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}"
+          {% if x.cell_id and v.history is defined %}
+          {% set h = v.history.get(x.cell_id) %}
+          {% if h %}
+          <a class="xs-rec" href="{{ url_for('xt_standard_detail', cell=x.cell_id, scenario=scenario, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}">{{ h.recommendation.label }}</a>
+          {% endif %}
+          {% elif x.cell_id %}
+          <a class="xs-rec {{ 'is-changed' if x.changed }}" href="{{ url_for('xt_standard_detail', cell=x.cell_id, scenario=scenario, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}"
              aria-label="Recommended {{ x.rec_target }} for {{ row.label }}, {{ sh }} — full argument and evidence">{{ x.rec_target if x.rec_target is not none else '—' }}</a>
           {% if x.by == 'ai' %}
           <span class="xs-ov-why"><b class="xs-ai-tag">AI</b> {{ x.rec_label }}{% if x.confidence is not none %} · {{ (x.confidence * 100) | round | int }}% sure{% endif %}{% if x.shared %} · shared target{% endif %}</span>

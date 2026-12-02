@@ -250,22 +250,16 @@ check("and prose is not", bedrock_client.extract_json("I think the target is fin
 print("\n5. The page without a model")
 bedrock_client.set_transport(None)
 c = client()
-r = c.get("/ld-management/cross-training?tab=model", follow_redirects=True)
+r = c.get("/ld-management/cross-training?tab=model&mview=standards", follow_redirects=True)
 html = r.get_data(as_text=True)
 check("the tab renders", r.status_code == 200)
-check("with the target review", "Are the targets right?" in html)
-check("and the forecast form", 'name="fc_volume"' in html)
-check("and no generated slots or loader", "data-llm-slot" not in html and "xt_model_explain" not in html
-      and "/model/explain" not in html)
+check("with the target review", "Cross-training targets" in html and "Standards by shift" in html)
+check("and a clear Bedrock availability message", "Connect an Amazon Bedrock model" in html)
+check("the legacy forecast and background explanation are out of the workspace",
+      'name="fc_volume"' not in html and "data-llm-slot" not in html and "/model/explain" not in html)
 r = c.get("/ld-management/cross-training/model/explain")
 check("the explain endpoint answers 'off' without an error", r.status_code == 200 and r.get_json()["status"] == "off"
       and not r.get_json()["slots"])
-key = MODEL["reviews"][0]["path_key"]
-r = c.get(f"/ld-management/cross-training?tab=model&fc_path={key}&fc_volume=4000&fc_rate=100", follow_redirects=True)
-html = r.get_data(as_text=True)
-check("a forecast is worked out with no model at all", r.status_code == 200 and "Cross-training target" in html)
-r = c.get(f"/ld-management/cross-training?tab=model&fc_path={key}&fc_volume=abc&fc_rate=100", follow_redirects=True)
-check("nonsense in the form is answered, not raised", r.status_code == 200 and "cannot be worked out" in r.get_data(as_text=True))
 
 print("\n6. The page with a model")
 reasons_for = {p["key"]: [f"Trained stands at {p['trained']} against {p['current_target']}."] for p in PAYLOAD["paths"]}
@@ -273,9 +267,9 @@ stub = reply_with({"overview": "Most targets sit away from the work.",
                    "paths": [{"key": k, "judgement": "about_right", "reasons": v + ["Down to 9876.5 an hour."]}
                              for k, v in reasons_for.items()]})
 bedrock_client.set_transport(stub)
-html = c.get("/ld-management/cross-training?tab=model", follow_redirects=True).get_data(as_text=True)
-check("slots and the loader appear once a model is configured",
-      "data-llm-slot" in html and "/model/explain" in html)
+html = c.get("/ld-management/cross-training?tab=model&mview=standards", follow_redirects=True).get_data(as_text=True)
+check("an on-demand consultation appears once a model is configured",
+      "Get Claude’s recommendation" in html and "/model/standard-consult" in html and not stub.calls)
 r = c.get("/ld-management/cross-training/model/explain?period=month")
 data = r.get_json()
 check("the explain endpoint fills slots", r.status_code == 200 and data["status"] == "ok" and data["slots"], data.get("status"))
@@ -287,8 +281,8 @@ check("every fragment says it was generated", all("Generated explanation" in v f
                                                    if k.startswith("card:") or k == "overview"))
 check("the fabricated figure never reaches the page", not any("9876" in v for v in data["slots"].values()))
 check("and the page says something was removed", data["dropped"] >= len(reasons_for) and "removed" in data["slots"]["overview"])
-check("the payload sent was the aggregates", json.loads(stub.calls[0]["messages"][0]["content"])["paths"][0]["key"]
-      == PAYLOAD["paths"][0]["key"])
+check("the payload sent was the aggregates", {p["key"] for b in stub.calls
+      for p in json.loads(b["messages"][0]["content"])["paths"]} == {p["key"] for p in PAYLOAD["paths"]})
 check("thinking blocks in the reply are skipped, not read as text", data["slots"])
 batches = math.ceil(len(PAYLOAD["paths"]) / application.CLM_LLM_BATCH)
 check("the paths are asked about in batches", len(stub.calls) == batches and

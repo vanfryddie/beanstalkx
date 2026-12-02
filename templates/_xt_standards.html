@@ -5,12 +5,14 @@
     from xt_planning.py; the only generated text is the wording in the
     right-hand panel, and only where a model is configured. -#}
 {% set v = sv %}
+{% from "_xt_review_option.html" import option_text, number %}
 {% set bar_pct = (v.settings.coverage_bar * 100) | round | int %}
 
 <div class="xs-head">
   <h2 class="xs-title">Cross-training standards</h2>
   <form class="xs-filters" method="GET" action="{{ url_for('cross_training') }}">
     <input type="hidden" name="tab" value="model">
+    <input type="hidden" name="mview" value="standards">
     <input type="hidden" name="scenario" value="{{ scenario }}">
     <input type="hidden" name="_fields" value="dept,eval_shift,weeks,sample,basis">
     <label class="xs-chip"><span class="sr-only">Department</span>
@@ -71,12 +73,14 @@
 {% else %}
 {% set r = v.result %}
 <div class="xs-summary">
-  <span><strong>{{ r.processes | length }}</strong> processes · <strong>{{ r.shifts | length }}</strong> shifts ·
+  <span><strong>{{ v.rows | length }}</strong> processes · <strong>{{ r.shifts | length }}</strong> shifts ·
     <strong>{{ r.standards }}</strong> standards</span>
-  <span><strong>{{ v.changes | length }}</strong> change{{ 's' if v.changes | length != 1 }} proposed{% if v.ai.enabled %} by the AI{% endif %}
+  {% set proposals = v.history_changes if v.history is defined else v.changes %}
+  <span><strong>{{ proposals | length }}</strong> recommended action{{ 's' if proposals | length != 1 }}{% if v.ai.enabled %} by the AI{% endif %}
     {% if r.no_data %} · {{ r.no_data }} without data{% endif %}</span>
 </div>
-{% if v.ai.enabled %}
+{% if v.history is defined %}
+{% elif v.ai.enabled %}
 <p class="xs-banner xs-ai-banner" id="xs-ai-status" data-pending="{{ v.ai.pending }}">
   {% if v.ai.pending %}<strong>The AI is working on {{ v.ai.pending }} recommendation{{ 's' if v.ai.pending != 1 }}.</strong>
     Each is checked against the replay of past shifts; the page fills in by itself when they are ready
@@ -95,7 +99,7 @@
 <div class="xs-layout">
   <section class="xs-card xs-grid-card">
     <h3>Standards by shift</h3>
-    <p class="xs-sub">Current source department and target headcount, the recommendation{% if v.ai.enabled %} (the AI's, where it has one){% endif %}, and the replay's check.</p>
+    <p class="xs-sub">{% if v.history is defined %}Select a process and shift to see the case for changing its training target, source department, or home headcount.{% else %}Current source department, target headcount, and the scenario recommendation.{% endif %}</p>
     <div class="dash-table-scroll">
       <table class="xs-grid">
         <colgroup><col class="xs-col-proc">{% for s in r.shifts %}<col>{% endfor %}</colgroup>
@@ -107,8 +111,16 @@
             <th scope="row"><span class="xs-proc">{{ row.process }}</span>{% if row.owner and row.owner != row.process %}<span class="xs-owner">{{ row.owner }}</span>{% endif %}</th>
             {% for s in r.shifts %}
             {% set c = row.cells.get(s) %}
+            {% set h = row.get('history', {}).get(s) %}
             <td>
-              {% if c %}
+              {% if h %}
+              {% set choice = h.recommendation %}
+              <a class="xs-cell xs-{{ choice.style }}" href="{{ url_for('xt_standard_detail', cell=h.id, scenario=scenario, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}">
+                <span class="xs-cell-top">{{ h.evidence.home_trained }} home · {{ h.evidence.cross_trained }} cross-trained{% if h.standard %} · target {{ h.target }}{% endif %}</span>
+                <span class="xs-cell-line">{{ option_text(choice) }}</span>
+                {% if h.evidence.current_coverage is not none %}<span class="xs-cell-replay">{{ (100*h.evidence.current_coverage) | round | int }}% replay coverage{% if h.evidence.uph is not none %} · {{ number(h.evidence.uph) }} UPH{% endif %}</span>{% endif %}
+              </a>
+              {% elif c %}
               <a class="xs-cell xs-{{ c.shown_verdict or c.verdict }}" href="{{ url_for('xt_standard_detail', cell=c.id, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}"
                  title="{{ c.days }} shifts replayed{% if c.coverage is not none %}; {{ (c.coverage * 100) | round | int }}% met plan at the current target{% endif %}">
                 <span class="xs-cell-top">{{ c.text }}</span>
@@ -127,14 +139,30 @@
     <p class="xs-foot">Coverage = % of scenario shifts meeting plan. Minimum {{ bar_pct }}%.
       {{ r.window[0] }} to {{ r.window[1] }}, each day played out against recent same weekdays.</p>
     {% else %}
-    <p class="xs-foot">Coverage = % of replayed shifts meeting plan. Minimum {{ bar_pct }}%.
-      {{ r.replayed_days }} shift-days in the window, {{ r.window[0] }} to {{ r.window[1] }}.</p>
+    <p class="xs-foot">Coverage is the share of replayed shifts the current qualified pool could cover. Target {{ bar_pct }}%.
+      {{ r.window[0] }} to {{ r.window[1] }}.</p>
     {% endif %}
   </section>
 
   <aside class="xs-card xs-why">
     <h3>Why change these standards?</h3>
-    {% if v.changes %}
+    {% if v.history is defined %}
+      {% if v.history_changes %}
+      <ol class="xs-changes">
+        {% for h in v.history_changes %}
+        <li id="why-{{ h.id | replace('|', '-') | replace(' ', '_') }}">
+          <span class="xs-why-where">{{ h.process }} · {{ shifts.get(h.shift, h.shift) | replace(' Shift', '') }}</span>
+          <strong class="xs-why-head xs-{{ h.recommendation.style }}">{{ option_text(h.recommendation) }}</strong>
+          <div class="xs-why-text"><p>{{ h.recommendation.reason }}</p></div>
+          <a class="xs-full" href="{{ url_for('xt_standard_detail', cell=h.id, scenario=scenario, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}">Evidence and alternatives <span aria-hidden="true">→</span></a>
+        </li>
+        {% endfor %}
+      </ol>
+      {% else %}
+      <p class="xs-sub">Open a process in the grid to see whether its target is supported or more evidence is needed.</p>
+      {% endif %}
+      {% if v.sample %}<p class="xs-fb-past">Feedback is off on sample data.</p>{% endif %}
+    {% elif v.changes %}
     <ol class="xs-changes">
       {% for c in v.changes %}
       <li id="why-{{ c.id | replace('|', '-') | replace(' ', '_') }}">
@@ -167,7 +195,7 @@
     {% endif %}
     <div class="xs-why-foot">
       <a href="#xs-assumptions" onclick="document.getElementById('xs-assumptions').open = true">View evidence &amp; assumptions</a>
-      <span>{{ 'Recommendations by the AI (Amazon Bedrock), checked by the replay' if v.ai.enabled else 'The replay (AI off)' }}</span>
+      {% if v.history is not defined %}<span>{{ 'Recommendations by the AI (Amazon Bedrock), checked by the replay' if v.ai.enabled else 'The replay (AI off)' }}</span>{% endif %}
     </div>
   </aside>
 </div>
@@ -274,6 +302,10 @@
 <details class="xi-more" id="xs-assumptions">
   <summary>Evidence &amp; assumptions</summary>
   <div class="xi-note">
+    {% if v.history is defined %}
+    <p>LDIS replays recorded process volume, rates and attendance with the current qualified pools. It reserves each source department’s own workload and hours recorded on other destinations before estimating spare capacity.</p>
+    <p>Lower targets retain the observed peak cross-trained hours. When only completed volume is available, a cut requires a longer history and must pass a 10% volume stress test. Coverage is calculated on the selected history window.</p>
+    {% else %}
     <p><strong>How a shift is replayed.</strong> For each past shift with volume: the veterans who were in
       (booked any hours), at the veteran rate for the day's shift length, plus the cross-trainees the
       standard would have provided — its target times the share of their department that was in that day,
@@ -294,6 +326,7 @@
       least 20 scheduled person-days to measure; otherwise {{ v.settings.absence_pct }}%.</p>
     <p><strong>Not modelled:</strong> which individuals moved, learning curves, and stoppages that headcount could
       not have fixed — the bar sitting below 100% is what absorbs those.</p>
+    {% endif %}
   </div>
 </details>
 {% endif %}

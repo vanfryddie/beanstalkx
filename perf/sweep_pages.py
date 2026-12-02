@@ -51,6 +51,7 @@ PAGES = [
     "/ld-management/cross-training?tab=exclusions",
     "/ld-management/cross-training?tab=insights",
     "/ld-management/cross-training?tab=model",
+    "/ld-management/cross-training?tab=model&mview=standards&sample=1",
     "/ld-management/cross-training?tab=definitions",
     "/ld-management/exclusions", "/ld-management/indirect-roles",
     "/ld-management/olr", "/ld-management/ambassadors/definitions",

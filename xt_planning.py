@@ -73,10 +73,12 @@ class Prepared:
 
         # Who: the roster decides who is employed; Hours on Function
         # decides home department and what each person is trained on.
-        roster = {_key(r["employee_login"]): r for r in data.get("roster") or []}
-        self.has_roster = bool(roster)
+        roster_rows = data.get("roster") or []
+        roster = {_key(r["employee_login"]): r for r in roster_rows if _key(r.get("status") or "Active") == "active"}
+        self.has_roster = bool(roster_rows)
         self.home, self.code, self.person_shift = {}, {}, {}
         self.trained = defaultdict(set)          # process -> logins
+        self.trained_by_shift = defaultdict(set)
         self.process_names = {}
         for row in data.get("hours") or []:
             login = _key(row["employee_login"])
@@ -91,7 +93,9 @@ class Prepared:
             if process:
                 self.process_names.setdefault(_key(process), process)
                 if row.get("trained_status") == "Trained":
-                    self.trained[_key(process)].add(login)
+                    key = _key(process)
+                    self.trained[key].add(login)
+                    self.trained_by_shift[key, row.get("shift")].add(login)
         for login, r in roster.items():
             if r.get("shift_pattern"):
                 self.code[login] = r["shift_pattern"]
@@ -151,6 +155,7 @@ class Prepared:
                 owner_votes[p][row["department"]] += 1
         self.present = defaultdict(set)
         self.work = defaultdict(list)
+        self.missing_work_units = set()
         for row in data.get("associate_day") or []:
             if not row.get("hours"):
                 continue
@@ -158,6 +163,8 @@ class Prepared:
             d, s, p = row["work_date"], row["shift"], _key(row["process"])
             self.present[(d, s)].add(login)
             self.work[(d, s, p)].append((login, row.get("units") or 0.0, row["hours"]))
+            if row.get("units") is None:
+                self.missing_work_units.add((d, s, p, login))
         # Who was in, by home department, and the work by process: what the
         # replay and the rates look up thousands of times, indexed once.
         self.present_by_dept = defaultdict(lambda: defaultdict(set))

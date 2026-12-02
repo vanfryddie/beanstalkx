@@ -7,8 +7,10 @@
     did not (people or rate, and whose rate), the alternatives, and the
     context it was judged under. The AI's wording and its own prediction
     load into their slots after the page, beside the computed figures. -#}
-{% block title %}{{ c.process }} · {{ c.shift | capitalize }} — Cross Learning Model{% endblock %}
+{% block title %}{{ (review or c).process }} · {{ (review or c).shift | capitalize }} — Cross Learning Model{% endblock %}
 {% block content %}
+{% set item = review or c %}
+{% if c %}
 {% set bar_pct = (c.bar * 100) | round | int if c.bar else 95 %}
 {% set d = c.diagnosis %}
 {% set replay_target = c.new_target if c.verdict in ('increase', 'decrease', 'switch') and c.new_target is not none
@@ -17,16 +19,21 @@
                  else (c.best_coverage if c.verdict in ('increase', 'decrease') else c.coverage) %}
 {% set rec_target = (0 if c.ai.action == 'remove' else (c.ai.target if c.ai.target is not none else c.target)) if c.ai_leads else replay_target %}
 {% set rec_cov = c.ai.coverage if c.ai_leads else replay_cov %}
-<p class="xm-crumb"><a href="{{ url_for('cross_training', tab='model', basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}#xs-overview">Cross Learning Model</a>
-  / {{ c.process }} · {{ shifts.get(c.shift, c.shift) }}</p>
-<h1 class="page-title">{{ c.process }} · {{ shifts.get(c.shift, c.shift) }}</h1>
-<p class="page-sub">Owned by {{ c.owner or 'no department (see Configuration → Questions)' }}.
+{% endif %}
+<p class="xm-crumb"><a href="{{ url_for('cross_training', tab='model', mview='standards', scenario=scenario, basis=v.basis, weeks=v.weeks, sample='1' if v.sample else None) }}#xs-overview">Cross Learning Model</a>
+  / {{ item.process }} · {{ shifts.get(item.shift, item.shift) }}</p>
+<h1 class="page-title">{{ item.process }} · {{ shifts.get(item.shift, item.shift) }}</h1>
+<p class="page-sub">Owned by {{ item.owner or 'no department (see Configuration → Questions)' }}.
   {% if paths %}Paths: {% for p in paths %}{{ p.label }}{{ ', ' if not loop.last }}{% endfor %}.{% endif %}
-  Sources: {{ c.sources | join(' + ') or 'none' }}.
-  {% if v.result.basis == 'scenario' %}Judged on the scenario {{ v.scenario.name if v.scenario else '' }}, {{ v.result.window[0] }} to {{ v.result.window[1] }}.
+  Sources: {{ (review.defined_sources if review else c.sources) | join(' + ') or 'none' }}.
+  {% if review %}Historic window {{ v.result.window[0] }} to {{ v.result.window[1] }}.
+  {% elif v.result.basis == 'scenario' %}Judged on the scenario {{ v.scenario.name if v.scenario else '' }}, {{ v.result.window[0] }} to {{ v.result.window[1] }}.
   {% else %}Judged on {{ c.days }} replayed {{ c.shift }} shifts, {{ v.result.window[0] }} to {{ v.result.window[1] }}.{% endif %}
   {% if v.sample %}<strong>Sample data — invented people.</strong>{% endif %}</p>
 
+{% if review %}
+{% include "_xt_review_detail.html" %}
+{% else %}
 <section class="xs-card xd-verdict">
   <div class="xd-numbers">
     <div><span>Trained now</span><b>{{ paths | sum(attribute='trained') if paths else (c.trained_now if c.trained_now is not none else '—') }}</b></div>
@@ -49,8 +56,9 @@
   </ol>
 
 </section>
+{% endif %}
 
-{% if c.curve %}
+{% if c and not review and c.curve %}
 {% set top = (c.curve | map(attribute=0) | max) or 1 %}
 <section class="xs-card xd-section">
   <h3 class="xd-sub">How coverage rises with the target</h3>
@@ -84,7 +92,7 @@
 </section>
 {% endif %}
 
-{% if d and d.n %}
+{% if c and d and d.n %}
 <section class="xs-card xd-section" id="why-met">
   <h3 class="xd-sub">Why shifts met plan, or did not</h3>
   <div class="xd-tally">
@@ -120,7 +128,7 @@
         <th scope="col" class="num">Hours / needed</th><th scope="col" class="num">Rate / plan</th>
         <th scope="col" class="num">Veterans h · rate</th><th scope="col" class="num">Cross-trainees h · rate</th>
         <th scope="col">Outcome</th><th scope="col">Lent (spare)</th>
-        <th scope="col">At {{ c.target }}</th>{% if c.verdict in ('increase', 'decrease') %}<th scope="col">At {{ rec_target }}</th>{% endif %}
+        {% if not review %}<th scope="col">At {{ c.target }}</th>{% if c.verdict in ('increase', 'decrease') %}<th scope="col">At {{ rec_target }}</th>{% endif %}{% endif %}
       </tr></thead>
       <tbody>
         {% for r in d.rows %}
@@ -137,8 +145,8 @@
             {% if r.people_short %} (~{{ r.people_short }} people){% endif %}
             {% if r.driver %}<span class="xm-dim">— {{ r.driver }}, {{ r.driver_detail }}</span>{% endif %}{% endif %}</td>
           <td>{% for dept, n in r.lend.items() %}{{ dept }} {{ n }} ({{ r.spare[dept] }}){{ '; ' if not loop.last }}{% endfor %}</td>
-          <td>{{ '✓' if r.covered_now else '✗' }}</td>
-          {% if c.verdict in ('increase', 'decrease') %}<td>{{ '✓' if r.covered_recommended else '✗' }}</td>{% endif %}
+          {% if not review %}<td>{{ '✓' if r.covered_now else '✗' }}</td>
+          {% if c.verdict in ('increase', 'decrease') %}<td>{{ '✓' if r.covered_recommended else '✗' }}</td>{% endif %}{% endif %}
         </tr>
         {% endfor %}
       </tbody>
@@ -148,12 +156,12 @@
 {% elif v.result.basis == 'scenario' %}
 <section class="xs-card xd-section"><p class="xs-sub">These are future days in a scenario: there is no “why it
   was met” to give, only whether the replay covers them, which the coverage above shows.</p></section>
-{% elif c.verdict == 'no_data' %}
+{% elif c and not review and c.verdict == 'no_data' %}
 <section class="xs-card xd-section"><p class="xs-sub">No shift in the window had volume for {{ c.process }} on
   {{ c.shift }}s ({{ c.why_missing }}), so there is nothing to replay and the target is kept as it is.</p></section>
 {% endif %}
 
-{% if c.options %}
+{% if c and not review and c.options %}
 <section class="xs-card xd-section">
   <h3 class="xd-sub">The alternatives</h3>
   <p class="xs-sub">Every other department allowed to staff {{ c.process }} on this shift, replayed alone. A switch is
@@ -177,21 +185,23 @@
 </section>
 {% endif %}
 
+{% if c %}
 <section class="xs-card xd-section">
   <h3 class="xd-sub">What it was judged under</h3>
   <ul class="xd-context">
     <li><strong>Staffing policy:</strong> {% if c.policy is none %}none — anyone trained may staff it{% elif c.home_only %}home team only{% else %}{{ c.policy | join(', ') }}{% endif %}{% if c.disallowed %}; {{ c.disallowed | join(', ') }} not allowed{% endif %}.</li>
     <li><strong>Season:</strong> {{ c.season_note or 'no season set apart' }}{% if c.season %}; {{ c.season }} on or near, so cuts are held{% endif %}.</li>
     <li><strong>Training:</strong> {{ '%g' % (c.train_hours or 0) }} hours a person{% if c.hourly_cost %}, {{ '%g' % c.hourly_cost }} an hour{% endif %}; {{ c.trained_now }} trained now in the sources.</li>
-    <li><strong>Bar:</strong> {{ bar_pct }}%{% if c.calibration %}, raised {{ (c.calibration * 100) | round(1) }} points because applied recommendations here under-delivered{% endif %}.</li>
-    <li><strong>Evidence needed to move a target:</strong> {{ c.min_shifts or v.settings.min_shifts }} shifts; this one has {{ c.days }}.</li>
+    <li><strong>Coverage threshold</strong> {{ (100 * review.bar) | round(1) if review else bar_pct }}%{% if not review and c.calibration %}, raised {{ (c.calibration * 100) | round(1) }} points because applied recommendations here under-delivered{% endif %}.</li>
+    <li><strong>Evidence needed to move a target:</strong> {{ c.min_shifts or v.settings.min_shifts }} shifts. This review has {{ review.evidence.shifts if review else c.days }}.</li>
     {% for dept, wd in c.rules %}<li><strong>Lending rule:</strong> {{ dept }} does not lend on {{ ['Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'][wd] }}.</li>{% endfor %}
-    {% for x in c.contention or [] %}<li><strong>Shared spare:</strong> on {{ x.days }} shifts {{ x.department }} was also asked by {{ x.with | join(', ') }}{% if c.shared_coverage is not none %}; shared out, the current target covers {{ (c.shared_coverage * 100) | round | int }}%{% endif %}.</li>{% endfor %}
+    {% for x in (c.contention or []) if not review %}<li><strong>Shared spare:</strong> on {{ x.days }} shifts {{ x.department }} was also asked by {{ x.with | join(', ') }}{% if c.shared_coverage is not none %}; shared out, the current target covers {{ (c.shared_coverage * 100) | round | int }}%{% endif %}.</li>{% endfor %}
     {% if c.not_run %}<li><strong>Your answer:</strong> it does not run on this shift.</li>{% endif %}
   </ul>
 </section>
+{% endif %}
 
-{% if c.feedback or not v.sample %}
+{% if (c and c.feedback) or not v.sample %}
 <section class="xs-card xd-section">
   <h3 class="xd-sub">Your call</h3>
   {% for fb in c.feedback %}

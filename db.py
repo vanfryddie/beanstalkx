@@ -30,6 +30,8 @@ import logging
 from datetime import datetime, date, timedelta
 from urllib.parse import quote
 
+import xt_processes
+
 DB_PATH = os.path.join(os.path.dirname(__file__), "data", "app.db")
 GLOBAL_DB_PATH = os.path.join(os.path.dirname(__file__), "data", "sites_registry.db")
 DEFAULT_SITE_CODE = "SCN2"
@@ -3548,6 +3550,61 @@ def _xt_source_employees(conn, source_depts, shift):
     return {r["employee_login"] for r in rows}
 
 
+def _xt_trained_profiles(conn, source_emps, process, shift):
+    if not source_emps or not process:
+        return []
+    grouped = xt_processes.is_sm(process)
+    names = tuple(xt_processes.SM_NAMES) if grouped else (process,)
+    match = "LOWER(TRIM(merged_function))" if grouped else "merged_function"
+    source_marks = ",".join("?" for _ in source_emps)
+    name_marks = ",".join("?" for _ in names)
+    found = conn.execute(
+        f"""SELECT employee_login, full_name, fclm_mapped, job_title, supervisor_login, merged_function,
+                   proficiency_status, last_date_on_process, hours_60, hours_90, hours_180
+            FROM xt_hours WHERE employee_login IN ({source_marks}) AND {match} IN ({name_marks})
+              AND trained_status='Trained' AND shift=? ORDER BY id""",
+        [*source_emps, *names, shift],
+    ).fetchall()
+    by_person = defaultdict(dict)
+    for row in found:
+        login = row["employee_login"]
+        name = xt_processes.SM_NAMES[row["merged_function"].strip().lower()] if grouped else process
+        parts = by_person[login.lower() if grouped else login]
+        previous = parts.get(name)
+        if previous is None or _xt_profile_rank(row) > _xt_profile_rank(previous):
+            parts[name] = row
+    out = []
+    for parts in by_person.values():
+        profile = dict(max(parts.values(), key=_xt_profile_rank), shift=shift)
+        if grouped:
+            hour_rows = [parts[xt_processes.PACK_SINGLES]] if xt_processes.PACK_SINGLES in parts else list(parts.values())
+            for field in ("hours_60", "hours_90", "hours_180"):
+                values = [row[field] for row in hour_rows if row[field] is not None]
+                profile[field] = sum(values) if values else None
+        out.append(profile)
+    return out
+
+
+def _xt_profile_rank(row):
+    return (row["proficiency_status"] != "Lapsed", row["last_date_on_process"] or "")
+
+
+def _xt_shift_counts(conn, sources, process, shift, threshold_days, *, pct=None, fixed_target=0):
+    source_emps = _xt_source_employees(conn, sources, shift) if sources else set()
+    headcount = len(source_emps)
+    target = round(headcount * pct) if pct is not None else fixed_target
+    profiles = _xt_trained_profiles(conn, source_emps, process, shift)
+    expiring_records = []
+    for profile in profiles:
+        _, days_until = compute_xt_expiry(profile["last_date_on_process"], profile["proficiency_status"], threshold_days)
+        if days_until is not None:
+            expiring_records.append({"login": profile["employee_login"], "name": profile["full_name"] or profile["employee_login"],
+                                     "days_until": days_until, "manager_login": profile["supervisor_login"],
+                                     "hours_180": profile["hours_180"]})
+    return {"headcount": headcount, "target": target, "actual": len(profiles),
+            "gap": len(profiles) - target, "expiring_records": expiring_records}
+
+
 def xt_rosters_if_worthwhile():
     """Who is in which department, on which shift, under which manager,
     and who is trained on what — read once, when a request has asked
@@ -3578,8 +3635,10 @@ def xt_rosters_if_worthwhile():
             by_dept_shift.setdefault(key, set()).add(login)
             by_manager.setdefault(key + (r["supervisor"],), set()).add(login)
             if r["trained_status"] == "Trained":
-                trained.setdefault((r["merged_function"], r["shift"]), {})[login] = \
-                    r["proficiency_status"]
+                process = xt_processes.standard_process(r["merged_function"])
+                statuses = trained.setdefault((process, r["shift"]), {})
+                if process != xt_processes.PACK_SINGLES or r["proficiency_status"] != "Lapsed" or login not in statuses:
+                    statuses[login] = r["proficiency_status"]
         return {"by_dept_shift": by_dept_shift, "by_manager": by_manager, "trained": trained}
 
     return bulk_read_after("xt_rosters", load)
@@ -3685,42 +3744,12 @@ def get_internal_xt_overview():
             "pct_label": f"{r['target_early']}/{r['target_late']}/{r['target_night']}",
             "source_dept": r["source_dept"], "target_process": r["target_process"], "shifts": {},
         }
-        for shift, target_key in (("early", "target_early"), ("late", "target_late"), ("night", "target_night")):
-            target = r[target_key] or 0
-            source_emps = _xt_source_employees(conn, [r["source_dept"]], shift) if r["source_dept"] else set()
-            headcount = len(source_emps)
-            expiring_records = []
-            if source_emps:
-                placeholders = ",".join("?" * len(source_emps))
-                trained_rows = conn.execute(
-                    f"""SELECT DISTINCT employee_login FROM xt_hours
-                        WHERE employee_login IN ({placeholders}) AND merged_function=? AND trained_status='Trained' AND shift=?""",
-                    list(source_emps) + [r["target_process"], shift],
-                ).fetchall()
-                actual = len(trained_rows)
-                trained_logins = [tr["employee_login"] for tr in trained_rows]
-                if trained_logins:
-                    placeholders2 = ",".join("?" * len(trained_logins))
-                    profile_rows = conn.execute(
-                        f"""SELECT employee_login, full_name, proficiency_status, last_date_on_process,
-                                   supervisor_login, hours_180 FROM xt_hours
-                            WHERE employee_login IN ({placeholders2}) AND merged_function=? AND shift=?""",
-                        trained_logins + [r["target_process"], shift],
-                    ).fetchall()
-                    for pr in profile_rows:
-                        expiry_date, days_until = compute_xt_expiry(pr["last_date_on_process"], pr["proficiency_status"], threshold_days)
-                        if days_until is not None:
-                            expiring_records.append({
-                                "login": pr["employee_login"], "name": pr["full_name"] or pr["employee_login"],
-                                "days_until": days_until, "expiry_date": expiry_date,
-                                "manager_login": pr["supervisor_login"], "hours_180": pr["hours_180"],
-                            })
-            else:
-                actual = 0
-            entry["shifts"][shift] = {
-                "headcount": headcount, "target": target, "actual": actual, "gap": actual - target,
-                "expiring_records": expiring_records,
-            }
+        entry["qualification_jobs"] = xt_processes.SM_JOBS if xt_processes.is_sm(r["target_process"]) else ()
+        for shift in SHIFTS:
+            entry["shifts"][shift] = _xt_shift_counts(
+                conn, [r["source_dept"]] if r["source_dept"] else [], r["target_process"], shift,
+                threshold_days, fixed_target=r[f"target_{shift}"] or 0,
+            )
         out.setdefault(r["direction"], []).append(entry)
     conn.close()
     return out
@@ -3739,20 +3768,7 @@ def get_internal_xt_trained_employees(target_id, shift=None):
     out = []
     for sh in shifts:
         source_emps = _xt_source_employees(conn, [row["source_dept"]], sh)
-        if not source_emps:
-            continue
-        placeholders = ",".join("?" * len(source_emps))
-        rows = conn.execute(
-            f"""SELECT DISTINCT employee_login, full_name, fclm_mapped, job_title, supervisor_login, hours_60, hours_90, hours_180
-                FROM xt_hours
-                WHERE employee_login IN ({placeholders}) AND merged_function=? AND trained_status='Trained' AND shift=?
-                ORDER BY full_name""",
-            list(source_emps) + [row["target_process"], sh],
-        ).fetchall()
-        for r in rows:
-            d = dict(r)
-            d["shift"] = sh
-            out.append(d)
+        out.extend(_xt_trained_profiles(conn, source_emps, row["target_process"], sh))
     conn.close()
     out.sort(key=lambda r: (r["shift"], r.get("full_name") or ""))
     return out
@@ -3954,42 +3970,10 @@ def get_xt_standards(scenario="general"):
             "pct_label": f"{round(std['pct']['early']*100)}%/{round(std['pct']['late']*100)}%/{round(std['pct']['night']*100)}%",
             "shifts": {},
         }
-        for shift in ["early", "late", "night"]:
-            source_emps = _xt_source_employees(conn, std["source"], shift) if std["source"] else set()
-            headcount = len(source_emps)
-            target = round(headcount * std["pct"][shift])
-            expiring_records = []
-            if source_emps:
-                placeholders = ",".join("?" * len(source_emps))
-                trained_rows = conn.execute(
-                    f"""SELECT DISTINCT employee_login FROM xt_hours
-                        WHERE employee_login IN ({placeholders}) AND merged_function=? AND trained_status='Trained' AND shift=?""",
-                    list(source_emps) + [std["target"], shift],
-                ).fetchall()
-                actual = len(trained_rows)
-                trained_logins = [r["employee_login"] for r in trained_rows]
-                if trained_logins:
-                    placeholders2 = ",".join("?" * len(trained_logins))
-                    profile_rows = conn.execute(
-                        f"""SELECT employee_login, full_name, proficiency_status, last_date_on_process,
-                                   supervisor_login, hours_180 FROM xt_hours
-                            WHERE employee_login IN ({placeholders2}) AND merged_function=? AND shift=?""",
-                        trained_logins + [std["target"], shift],
-                    ).fetchall()
-                    for pr in profile_rows:
-                        expiry_date, days_until = compute_xt_expiry(pr["last_date_on_process"], pr["proficiency_status"], threshold_days)
-                        if days_until is not None:
-                            expiring_records.append({
-                                "login": pr["employee_login"], "name": pr["full_name"] or pr["employee_login"],
-                                "days_until": days_until, "expiry_date": expiry_date,
-                                "manager_login": pr["supervisor_login"], "hours_180": pr["hours_180"],
-                            })
-            else:
-                actual = 0
-            row["shifts"][shift] = {
-                "headcount": headcount, "target": target, "actual": actual, "gap": actual - target,
-                "expiring_records": expiring_records,
-            }
+        row["qualification_jobs"] = xt_processes.SM_JOBS if xt_processes.is_sm(std["target"]) else ()
+        for shift in SHIFTS:
+            row["shifts"][shift] = _xt_shift_counts(conn, std["source"], std["target"], shift,
+                                                    threshold_days, pct=std["pct"][shift])
         out.append(row)
     conn.close()
     return out
@@ -4044,20 +4028,7 @@ def get_xt_trained_employees(key, shift=None, scenario="general"):
     out = []
     for sh in shifts:
         source_emps = _xt_source_employees(conn, std["source"], sh)
-        if not source_emps:
-            continue
-        placeholders = ",".join("?" * len(source_emps))
-        rows = conn.execute(
-            f"""SELECT DISTINCT employee_login, full_name, fclm_mapped, job_title, supervisor_login, hours_60, hours_90, hours_180
-                FROM xt_hours
-                WHERE employee_login IN ({placeholders}) AND merged_function=? AND trained_status='Trained' AND shift=?
-                ORDER BY full_name""",
-            list(source_emps) + [std["target"], sh],
-        ).fetchall()
-        for r in rows:
-            d = dict(r)
-            d["shift"] = sh
-            out.append(d)
+        out.extend(_xt_trained_profiles(conn, source_emps, std["target"], sh))
     conn.close()
     out.sort(key=lambda r: (r["shift"], r.get("full_name") or ""))
     return out
@@ -11862,7 +11833,7 @@ def load_planning_data(since=None):
     the in-memory sample and a site's real tables go through one path."""
     conn = get_db()
     roster = [dict(r) for r in conn.execute(
-        "SELECT employee_login, shift_pattern, shift FROM employee_roster").fetchall()]
+        "SELECT employee_login, shift_pattern, shift, status FROM employee_roster").fetchall()]
     hours = [dict(r) for r in conn.execute(
         "SELECT LOWER(employee_login) AS employee_login, fclm_mapped, merged_function, "
         "trained_status, shift_pattern, shift FROM xt_hours WHERE employee_login IS NOT NULL").fetchall()]
@@ -11871,10 +11842,10 @@ def load_planning_data(since=None):
     calendar = [dict(r) for r in conn.execute(
         "SELECT shift_code, side, shift, pattern, work_date, hours FROM shift_calendar" + where, params).fetchall()]
     process_day = [dict(r) for r in conn.execute(
-        "SELECT work_date, shift, process, department, units, hours, plan_units, plan_rate "
+        "SELECT work_date, shift, process, department, units, hours, plan_units, plan_rate, uploaded_at "
         "FROM process_volume" + where, params).fetchall()]
     associate_day = [dict(r) for r in conn.execute(
-        "SELECT work_date, shift, employee_login, process, units, hours FROM associate_day" + where, params).fetchall()]
+        "SELECT work_date, shift, employee_login, process, units, hours, uploaded_at FROM associate_day" + where, params).fetchall()]
     conn.close()
     try:
         owners = json.loads(get_app_setting("xt_process_owners") or "{}")

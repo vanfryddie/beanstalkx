@@ -5,6 +5,7 @@
     <button type="button" class="xt-path-summary" onclick="{{ show_fn }}('{{ row.key }}', null, '{{ row.pct_label }} {{ row.label|e }}')">
       <span class="xt-path-rate">{{ row.pct_label }}</span>
       <strong class="xt-path-name">{{ row.label }}</strong>
+      {% if row.qualification_jobs %}<span class="xt-path-action">{{ row.qualification_jobs | join(', ') }}</span>{% endif %}
       <span class="xt-path-action">View associates <span aria-hidden="true">→</span></span>
     </button>
     <div class="xt-shift-grid">

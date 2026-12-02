@@ -1,0 +1,52 @@
+{% from "_xt_review_option.html" import option_text, option_details, number %}
+{% set e = review.evidence %}
+{% set o = review.recommendation %}
+<section class="xs-card xd-verdict">
+  <div class="xd-numbers">
+    <div><span>Qualified home</span><b>{{ e.home_trained }}</b></div>
+    <div><span>Qualified cross-trained</span><b>{{ e.cross_trained }}</b></div>
+    <div><span>Current target</span><b>{{ review.target if review.standard else '—' }}</b></div>
+    <div><span>Avg. units / shift</span><b>{{ number(e.completed_units) }}</b><em>{{ number(e.planned_units) }} planned</em></div>
+    <div><span>Avg. UPH</span><b>{{ number(e.uph) }}</b><em>{{ number(e.plan_uph) }} planned</em></div>
+    <div><span>Current pool replay coverage</span><b>{{ (e.current_coverage * 100) | round(1) ~ '%' if e.current_coverage is not none else '—' }}</b><em>{{ e.shifts }} shifts</em></div>
+  </div>
+  <h2 class="xd-head xs-{{ o.style }}">{{ option_text(o) }}</h2>
+  <p>{{ o.reason }} {{ option_details(o) }}</p>
+  {% if o.coverage is not none and o.action not in ('keep', 'hold', 'fix_rate', 'train_home') %}
+  <p>Expected coverage on the historical replay {{ (o.coverage * 100) | round(1) }}%{% if o.tested_volume_factor and o.tested_volume_factor > 1 %} under the volume stress test{% endif %}.</p>
+  {% endif %}
+  {% if v.llm_enabled and (e.options | length > 1 or o.action != 'hold') %}
+  <button class="btn btn-ghost btn-sm" type="button" data-xt-review="{{ url_for('xt_labour_review', scenario=scenario, cell=review.id, weeks=v.weeks, sample='1' if v.sample else '0') }}">Review with Claude</button>
+  <div class="xs-why-text" role="status" aria-live="polite"></div>
+  <script defer src="{{ asset('xt_review.js') }}"></script>
+  {% endif %}
+</section>
+<section class="xs-card xd-section">
+  <h3 class="xd-sub">The argument</h3>
+  <ul class="xd-evidence">
+    {% if e.actual_checks %}<li>{{ e.actual_hits }} of {{ e.actual_checks }} recorded shifts met the available plan measures. {{ e.rate_misses }} missed the rate target.</li>{% endif %}
+    {% if e.home_rate is not none or e.xt_rate is not none %}
+    <li>Average UPH by group{% if e.home_rate is not none %} · home {{ number(e.home_rate) }}{% endif %}{% if e.xt_rate is not none %} · cross-trained {{ number(e.xt_rate) }}{% endif %}.</li>
+    {% endif %}
+    {% if e.volume_trend is not none %}<li>Average completed units changed {{ '%+.1f' | format(e.volume_trend) }}% in the more recent half of the review period.</li>{% endif %}
+    {% if e.rate_trend is not none %}<li>Average UPH changed {{ '%+.1f' | format(e.rate_trend) }}% over the same comparison.</li>{% endif %}
+    {% if review.weights and e.target_coverage is not none %}<li>At full qualification, the configured target would cover {{ (100 * e.target_coverage) | round(1) }}% of the replay with current source headcount.</li>{% endif %}
+    {% if e.configured_gap %}<li>{{ e.configured_gap }} qualifications short across configured sources.</li>{% endif %}
+    {% if e.shifts %}<li>Peak recorded cross-trained hours equal {{ e.peak_cross_fte }} full shifts. {% if not e.planned_shifts %}The history contains completed units only.{% endif %}</li>{% endif %}
+  </ul>
+  {% if e.sources %}
+    <h4 class="xd-h4">Source departments</h4>
+    <div class="dash-table-scroll"><table class="dash-table">
+      <thead><tr><th scope="col">Department</th><th scope="col">Qualified</th><th scope="col">Shifts with spare capacity</th><th scope="col">UPH here</th></tr></thead>
+      <tbody>{% for src in e.sources %}
+        <tr><th scope="row">{{ src.department }}</th><td>{{ src.trained }}</td><td>{{ src.days_spare }}</td><td>{{ number(src.rate) }}{% if src.pooled_rate %} (pooled){% endif %}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+  {% endif %}
+  {% if e.options | length > 1 %}
+    <h4 class="xd-h4">Other options evaluated</h4>
+    <ul class="xd-evidence">{% for alt in e.options[1:] %}
+      <li><strong>{{ option_text(alt) }}</strong>. {{ option_details(alt) }}{% if alt.coverage is not none and alt.action not in ('keep', 'hold', 'fix_rate') %} {{ (100 * alt.coverage) | round(1) }}% replay coverage.{% endif %}</li>
+    {% endfor %}</ul>
+  {% endif %}
+</section>

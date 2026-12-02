@@ -8,6 +8,7 @@
 <h1 class="page-title">Cross-Training</h1>
 <p class="page-sub">
 {% if tab == 'directory' %}Look up a specific associate's trained processes, or see cross-training coverage by department and process — including anything happening outside the ten approved standards below.
+{% elif tab == 'model' %}Evaluate qualification targets for approved and internal standards.
 {% else %}Approved cross-training paths, target % of source headcount, and where actuals currently stand — recalculated live from trained status built from FCLM.
   Positive gaps mean you're ahead of target; negative means behind. Click a path name for all three shifts, or an Actuals number for just that shift.{% endif %}
 </p>
@@ -21,7 +22,7 @@
   {% endif %}
   {% if can_manage_xt %}
   <a href="{{ url_for('cross_training', tab='insights') }}" class="{{ 'active' if tab=='insights' }}">Insights</a>
-  <a href="{{ url_for('cross_training', tab='model') }}" class="{{ 'active' if tab=='model' }}">Cross Learning Model</a>
+  <a href="{{ url_for('cross_training', tab='model', mview='standards', scenario=scenario, sample='0') }}" class="{{ 'active' if tab=='model' }}">Cross Learning Model</a>
   <a href="{{ url_for('cross_training', tab='definitions') }}" class="{{ 'active' if tab=='definitions' }}">Definitions</a>
   {% endif %}
 </div>
@@ -40,6 +41,7 @@
 </div>
 {% endif %}
 
+{% if tab != 'model' %}
 <div class="panel xt-data-strip">
   <p>
     <span class="status-dot" aria-hidden="true"></span>
@@ -48,6 +50,7 @@
   </p>
   <a href="{{ url_for('ld_settings', tab='data') }}" class="btn btn-ghost btn-sm">Manage source data <span aria-hidden="true">→</span></a>
 </div>
+{% endif %}
 
 {% if tab == 'standards' and internal_xt_overview %}
 <div class="panel" style="margin-bottom:16px;">

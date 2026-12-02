@@ -1,0 +1,180 @@
+{% set w = target_workspace %}
+{% set p = w.selected %}
+{% macro number(n) -%}
+  {{ '{:,.1f}'.format(n).removesuffix('.0') if n is not none else '—' }}
+{%- endmacro %}
+{% macro percent(n) -%}
+  {{ number(100*n) ~ '%' if n is not none else '—' }}
+{%- endmacro %}
+{% macro shift_url(id, shift) -%}
+{{ url_for('cross_training', tab='model', mview='standards', scenario=w.scenario, weeks=w.weeks, sample='1' if w.sample else '0',
+  xt_path=id, xt_shift=shift, xt_direction=w.direction, xt_filter_shift=w.shift, xt_search=w.search) }}
+{%- endmacro %}
+<section class="xtw" aria-labelledby="xtw-title">
+  <header class="xtw-hero">
+    <div>
+      <h2 id="xtw-title">Cross-training targets</h2>
+      <p>Review approved and internal paths against recorded workload, qualifications and source capacity.</p>
+    </div>
+    <a class="xtw-button xtw-secondary" href="{{ url_for('cross_training', tab='model', mview='config', scenario=w.scenario, sample='1' if w.sample else '0') }}">Configuration</a>
+  </header>
+
+  <dl class="xtw-overview">
+    <div><dt>Standard paths shown</dt><dd>{{ w.rows | length }}</dd></div>
+    <div><dt>Path shifts below target</dt><dd>{{ w.low }}</dd></div>
+    <div><dt>Target changes supported</dt><dd>{{ w.changes }}</dd></div>
+    <div><dt>Path shifts held for review</dt><dd>{{ w.holds }}</dd></div>
+  </dl>
+
+  <form class="xtw-filter" method="GET" action="{{ url_for('cross_training') }}">
+    <input type="hidden" name="tab" value="model">
+    <input type="hidden" name="mview" value="standards">
+    <input type="hidden" name="_fields" value="xt_direction,xt_filter_shift,xt_search,xt_path,xt_shift,weeks,scenario,sample">
+    <label class="xtw-search"><span>Find a path</span><input type="search" name="xt_search" value="{{ w.search }}" placeholder="Path, source or destination" maxlength="100"></label>
+    <label><span>Direction</span><select name="xt_direction">
+      <option value="">All directions</option>
+      <option value="ib" {{ 'selected' if w.direction == 'ib' }}>Inbound</option>
+      <option value="ob" {{ 'selected' if w.direction == 'ob' }}>Outbound</option>
+    </select></label>
+    <label><span>Shift</span><select name="xt_filter_shift">
+      <option value="">All shifts</option>{% for s, name in shifts.items() %}
+      <option value="{{ s }}" {{ 'selected' if w.shift == s }}>{{ name }}</option>{% endfor %}
+    </select></label>
+    <label><span>History</span><select name="weeks">{% for n in w.windows %}
+      <option value="{{ n }}" {{ 'selected' if w.weeks == n }}>Last {{ n }} weeks</option>{% endfor %}
+    </select></label>
+    <label><span>Standard set</span><select name="scenario">{% for key, name in xt_scenarios %}
+      <option value="{{ key }}" {{ 'selected' if w.scenario == key }}>{{ name }}</option>{% endfor %}
+    </select></label>
+    <label><span>Data</span><select name="sample"><option value="0">Site data</option><option value="1" {{ 'selected' if w.sample }}>Sample data</option></select></label>
+    <button class="xtw-button xtw-secondary" type="submit">Update view</button>
+  </form>
+  {% if w.sample %}<p class="xtw-notice">Sample data uses invented qualifications and operating history. Use site data for decisions.</p>{% endif %}
+  {% if w.mismatches %}<p class="xtw-notice">Roster and Standards counts differ on {{ w.mismatches }} path shifts in this view. Review both counts before changing targets.</p>{% endif %}
+
+  <div class="xtw-layout">
+    <section class="xtw-panel xtw-matrix" aria-labelledby="xtw-matrix-title">
+      <div class="xtw-panel-head">
+        <h3 id="xtw-matrix-title">{{ 'Sample standards by shift' if w.sample else 'Standards by shift' }}</h3>
+        <p>{{ 'Sample trained / target.' if w.sample else 'Trained / target from Cross-Training Standards.' }} Select a shift to see the evidence.</p>
+      </div>
+      {% if w.rows %}
+      <div class="xtw-table-scroll" tabindex="0" aria-label="Standards by shift table">
+        <table class="xtw-table">
+          <thead><tr><th scope="col">Path</th>{% for shift in w.shifts %}<th scope="col">{{ shifts[shift] | replace(' Shift', '') }}</th>{% endfor %}</tr></thead>
+          {% for kind, title in [('standard', 'Approved cross-training standards'), ('internal', 'Internal cross-training standards')] %}
+          {% set paths = w.rows | selectattr('kind', 'equalto', kind) | list %}
+          {% if paths %}
+          <tbody>
+            <tr class="xtw-path-group"><th scope="rowgroup" colspan="{{ 1 + w.shifts | length }}">{{ title }}</th></tr>
+            {% for row in paths %}
+            <tr>
+              <th scope="row"><strong>{{ row.label }}</strong>
+                <small class="xtw-path-source">{{ row.sources | join(' + ') or 'Source missing' }}</small>
+                <small>{{ row.process or 'Destination missing' }}</small>
+                {% if row.qualification_jobs %}<small>{{ row.qualification_jobs | join(', ') }}</small>{% endif %}
+              </th>
+              {% for shift in w.shifts %}
+              {% set cell = row.shifts.get(shift) %}
+              <td>
+                {% if cell %}
+                {% set result = cell.recommendation %}
+                {% set active = p and p.path_id == cell.path_id and p.shift == cell.shift %}
+                <a class="xtw-cell {{ 'is-selected' if active }}" href="{{ shift_url(cell.path_id, cell.shift) }}#xtw-decision"
+                   aria-label="{{ row.label }}, {{ shifts[shift] }}, {{ cell.trained }} trained, target {{ cell.target }}, {{ result.label }}"
+                   {% if active %}aria-current="true"{% endif %}>
+                  <span class="xtw-pool"><strong>{{ cell.trained }}</strong><span> / {{ cell.target }}</span></span>
+                  <span class="xtw-action xtw-{{ result.tone }}">{{ result.label }}{% if result.target != cell.target %} to {{ result.target }}{% endif %}</span>
+                </a>
+                {% else %}<span class="xtw-muted">—</span>{% endif %}
+              </td>
+              {% endfor %}
+            </tr>
+            {% endfor %}
+          </tbody>
+          {% endif %}
+          {% endfor %}
+        </table>
+      </div>
+      {% else %}<p class="xtw-empty">No standards match this view.</p>{% endif %}
+    </section>
+
+    {% if p %}
+    {% set e = p.evidence %}
+    {% set o = p.recommendation %}
+    <section class="xtw-panel xtw-decision" id="xtw-decision" aria-labelledby="xtw-decision-title">
+      <div class="xtw-decision-head">
+        <p>{{ shifts[p.shift] }} · {{ 'Internal standard' if p.kind == 'internal' else 'Approved standard' }}</p>
+        <h3 id="xtw-decision-title">{{ p.label }}</h3>
+        <p>{{ p.source_departments | join(' + ') or 'Source missing' }} → {{ p.process or 'Destination missing' }}</p>
+        {% if p.qualification_jobs %}<p>{{ p.qualification_jobs | join(', ') }}</p>{% endif %}
+      </div>
+      <div class="xtw-verdict xtw-{{ o.tone }}">
+        <p>{{ o.label }}</p>
+        <strong>{{ p.target }}{% if o.target != p.target %} <span aria-hidden="true">→</span> {{ o.target }}{% endif %} <small>qualified target</small></strong>
+        <div>{{ o.reason }}</div>
+        {% if o.hire %}<div><strong>+{{ o.hire }}</strong> qualified in {{ e.owner }} for this shift and destination.</div>{% endif %}
+        {% if o.new_trainees %}<div>{{ o.new_trainees }} to qualify · {{ number(o.training_hours) }} training hours.</div>{% endif %}
+      </div>
+
+      <section class="xtw-consult" aria-labelledby="xtw-consult-title">
+        <h4 id="xtw-consult-title">AI recommendation</h4>
+        {% if w.model %}
+        <form data-xt-consult action="{{ url_for('xt_standard_consult') }}" method="POST">
+          <input type="hidden" name="scenario" value="{{ w.scenario }}"><input type="hidden" name="sample" value="{{ '1' if w.sample else '0' }}">
+          <input type="hidden" name="weeks" value="{{ w.weeks }}"><input type="hidden" name="xt_path" value="{{ p.path_id }}"><input type="hidden" name="xt_shift" value="{{ p.shift }}">
+          <label for="xtw-question">Question for Claude <span class="xtw-muted">(optional)</span></label>
+          <textarea id="xtw-question" name="question" rows="2" maxlength="500" placeholder="What would justify lowering this target?"></textarea>
+          <button type="submit" class="xtw-button xtw-primary">Get Claude’s recommendation</button>
+        </form>
+        <div class="xtw-answer" role="status" aria-live="polite"></div>
+        {% else %}
+        <p>Connect an Amazon Bedrock model to enable Claude’s review of these options.</p>
+        {% endif %}
+      </section>
+      <section class="xtw-evidence" aria-labelledby="xtw-evidence-title">
+        <h4 id="xtw-evidence-title">Evidence</h4>
+        {% if e.warnings %}
+        <ul class="xtw-warnings">{% for warning in e.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>
+        {% endif %}
+        <dl>
+          <div><dt>{{ 'Sample trained / target' if w.sample else 'Standards trained / target' }}</dt><dd>{{ p.trained }} / {{ p.target }}</dd></div>
+          {% if not w.sample %}
+          <div><dt>Standards source headcount</dt><dd>{{ p.headcount }}</dd></div>
+          <div><dt>Roster-verified qualified / mapped source headcount</dt><dd>{{ number(e.roster_qualified) }} / {{ number(e.roster_headcount) }}</dd></div>
+          {% endif %}
+          <div><dt>Destination home team qualified</dt><dd>{{ number(e.home_qualified) }}</dd></div>
+          <div><dt>Shifts with workload and attendance</dt><dd>{{ e.history_shifts }}{% if e.last_shift %} <small>through {{ e.last_shift }}</small>{% endif %}</dd></div>
+          <div><dt>Average completed units / shift</dt><dd>{{ number(e.average_volume) }}</dd></div>
+          <div><dt>Actual UPH / average planned UPH</dt><dd>{{ number(e.actual_uph) }} / {{ number(e.plan_uph) }}</dd></div>
+          <div><dt>Home team / this source UPH</dt><dd>{{ number(e.home_uph) }} / {{ number(e.source_uph) }}</dd></div>
+          <div><dt>Hours share · home / other departments</dt><dd>{{ percent(e.home_share) }} / {{ percent(e.external_share) }}</dd></div>
+          {% if e.unmapped_share %}<div><dt>Hours with unmapped home department</dt><dd>{{ percent(e.unmapped_share) }}</dd></div>{% endif %}
+          <div><dt>Source capacity available</dt><dd>{{ e.source_available_shifts }} of {{ e.history_shifts }} shifts</dd></div>
+          <div><dt>Peak people deployed from source</dt><dd>{{ e.peak if e.history_shifts else '—' }}</dd></div>
+          <div><dt>Current qualified pool coverage</dt><dd>{{ percent(e.coverage) }}</dd></div>
+          {% if o.target != p.target or o.hire or o.key == 'fill' %}
+          <div><dt>Coverage with proposed option{% if o.volume_factor > 1 %} · +10% volume test{% endif %}</dt><dd>{{ percent(o.coverage) }}</dd></div>
+          {% endif %}
+        </dl>
+      </section>
+
+      <details class="xtw-assumptions">
+        <summary>Assumptions and limits</summary>
+        <ul>
+          <li>History window {{ w.start }} to {{ w.end }}. The threshold is {{ percent(w.settings.coverage_bar) }} and the minimum is {{ w.settings.min_shifts }} shifts with workload and attendance.{% if e.season_basis %} Season selection: {{ e.season_basis }}.{% endif %}</li>
+          <li>Live trained counts and targets match Cross-Training Standards. The roster check uses active employee records matched by department and shift. Planned units are available on {{ e.planned_shifts }} of {{ e.history_shifts }} reviewed shifts. Completed volume can understate demand.</li>
+          {% if p.qualification_jobs %}<li>Pack Singles counts each associate once if trained on any SM job. Workload and rates use the combined process and its historical job mix. Coverage is an estimate for the group.</li>{% endif %}
+          <li>Coverage replays historical workload, observed attendance and known commitments. Missing source capacity receives no credit. The model uses recorded shift length or a configured fallback of {{ number(w.settings.shift_hours) }} hours.</li>
+          <li>Other configured sources are held at their current qualified depth{% if e.peer_sources %} ({{ e.peer_sources | join(', ') }}){% endif %}. Review the combined effect before making several target changes.</li>
+          <li>Lower targets preserve peak source use. Completed-volume cuts also require a longer record and a 10% volume stress test.</li>
+          {% if e.owner %}
+          <li>Destination owner {{ e.owner }}. {% if e.owner_how == 'answer' %}Confirmed in Configuration.{% elif e.owner_how == 'volume' %}Taken from the process volume import.{% else %}Inferred from qualification records. Confirm ownership in Configuration.{% endif %}</li>
+          {% endif %}
+        </ul>
+      </details>
+    </section>
+    {% endif %}
+  </div>
+</section>
+<script defer src="{{ asset('xt_targets.js') }}"></script>

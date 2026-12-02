@@ -473,55 +473,18 @@ db.set_current_site("SCN2")
 print("\n4. The page")
 application._XT_PREP_CACHE.clear()
 c = client("SCN2")
-html = c.get("/ld-management/cross-training?tab=model&_fields=sample", follow_redirects=True).get_data(as_text=True)
-check("without associate-day data the page says there is nothing to replay",
-      "Cross-training standards" in html and "Nothing to replay yet" in html)
-check("and the old model is still there, folded below", "The path-by-path model" in html and "clm-legacy" in html)
-r = c.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True)
+html = c.get("/ld-management/cross-training?tab=model&mview=standards&_fields=sample", follow_redirects=True).get_data(as_text=True)
+check("without associate-day data the workspace still displays the standards",
+      "Cross-training targets" in html and "Standards by shift" in html)
+check("the removed sections are out of the workspace", all(x not in html for x in (
+      "The path-by-path model", "Labour mix &amp; rate performance", "Plan one day", "Planned volume &amp; scenarios")))
+r = c.get("/ld-management/cross-training?tab=model&mview=standards&sample=1", follow_redirects=True)
 html = r.get_data(as_text=True)
-check("sample data renders the grid", r.status_code == 200 and "Standards by shift" in html and "xs-grid" in html)
-check("with the summary line and the reasons panel", "standards</span>" in html and " proposed" in html
-      and "Why change these standards?" in html)
-check("and says plainly that it is sample data", "made-up site" in html)
-check("every verdict class is one of the ten", all(v in ("keep", "increase", "decrease", "switch", "hire", "no_data",
-                                                          "hold", "home_only", "fix_rate", "conflict")
-      for v in __import__("re").findall(r'class="xs-cell xs-(\w+)"', html)))
-check("without a model the page says the AI is off and shows the replay's reasons", "The AI is off" in html
-      and "The replay (AI off)" in html and "replayed shifts missed plan" in html)
-d = (date.today() + timedelta(days=2)).isoformat()
-r = c.get(f"/ld-management/cross-training?tab=model&sample=1&dp_process=Pack+Singles&dp_shift=early&dp_date={d}"
-          "&dp_volume=30000", follow_redirects=True)
-html = r.get_data(as_text=True)
-check("the day plan answers", "Veterans available" in html and "Cross-trainees from" in html)
-r = c.get("/ld-management/cross-training?tab=model&sample=1&dp_process=Pack+Singles&dp_date=nonsense&dp_volume=1",
-          follow_redirects=True)
-check("a bad date is answered, not raised", r.status_code == 200 and "Give a date" in r.get_data(as_text=True))
-
-html = c.get("/ld-management/cross-training?tab=model&sample=1&_fields=lm_kind,lm_key,lm_dept,lm_shift,lm_all",
-             follow_redirects=True).get_data(as_text=True)
-check("the labour mix is the second section", html.find("Standards by shift") < html.find("Labour mix &amp; rate performance")
-      < html.find("Plan one day"))
-check("with the shift overview and the process detail", "Shift overview" in html and "Department &amp; process detail" in html)
-check("defaulting to a whole week", 'class="active">Week' in html)
-check("and Central, as the calendar marks it", ">Central</th>" in html)
-check("cross-trainee rows open to their home departments", "by home department" in html and 'class="xm-toggle"' in html)
-rows = html.count('<tr class="xm-sub-row"') + html.count("xm-chev")
-all_html = c.get("/ld-management/cross-training?tab=model&sample=1&lm_all=1", follow_redirects=True).get_data(as_text=True)
-check("View all processes shows more rows than the default", all_html.count("xm-chev") > html.count("xm-chev"),
-      (html.count("xm-chev"), all_html.count("xm-chev")))
-month = c.get("/ld-management/cross-training?tab=model&sample=1&lm_kind=month&lm_all=",
-              follow_redirects=True).get_data(as_text=True)
-check("Month switches the period", 'class="active">Month' in month and "Shift overview" in month)
-bad = c.get("/ld-management/cross-training?tab=model&sample=1&lm_kind=week&lm_key=1999-01-04", follow_redirects=True)
-check("a period not in the data falls back to the default", bad.status_code == 200 and "Shift overview" in bad.get_data(as_text=True))
-
-from datetime import date as _today_cls
+check("sample data renders the standards matrix", r.status_code == 200 and "Sample standards by shift" in html
+      and "xtw-table" in html and "Sample data uses invented qualifications" in html)
+check("with a recommendation and its assumptions", "xtw-verdict" in html and "Assumptions and limits" in html)
 for sc in db.list_scenarios():
     db.delete_scenario(sc["id"])
-html = c.get("/ld-management/cross-training?tab=model&sample=1&basis=forecast", follow_redirects=True).get_data(as_text=True)
-check("the forecast can be judged against", "Forecast, next 4 weeks" in html and "scenario shifts" in html)
-check("and the scenario editor shows how reliable each forecast has been", "Planned volume &amp; scenarios" in html
-      and "% accurate" in html)
 start = (date.today() + timedelta(days=1)).isoformat()
 r = c.post("/ld-management/cross-training/model/scenario",
            data={"sample": "1", "name": "Peak", "start": start, "weeks": "2", "multiplier": "130",
@@ -532,7 +495,8 @@ got = db.get_scenario(saved[0]["id"]) if saved else {}
 check("with its lines, keyed as the evaluation reads them",
       got.get("lines", {}).get(("pack singles", "early")) == {"planned_units": 40000.0, "plan_rate": 150.0},
       got.get("lines"))
-check("and the page judges against it straight away", "volume at 130%" in r.get_data(as_text=True))
+check("the scenario endpoint returns to the standards workspace", r.status_code == 200
+      and "Cross-training targets" in r.get_data(as_text=True))
 bad = c.post("/ld-management/cross-training/model/scenario",
              data={"sample": "1", "name": "Bad", "start": start, "weeks": "2", "multiplier": "130",
                    "units|pack singles|early": "-5"}, follow_redirects=True)
@@ -542,8 +506,6 @@ bad = c.post("/ld-management/cross-training/model/scenario",
 check("so is a nameless 40-week one", "Give the scenario a name" in bad.get_data(as_text=True))
 c.post("/ld-management/cross-training/model/scenario", data={"sample": "1", "scenario_id": str(saved[0]["id"]), "delete": "1"})
 check("and one can be deleted", not db.list_scenarios())
-check("an unknown basis falls back to the past", "Judge on the past" in
-      c.get("/ld-management/cross-training?tab=model&sample=1&basis=999", follow_redirects=True).get_data(as_text=True))
 
 ctx = application.application.test_request_context(); ctx.push(); db.begin_request_scope()
 paths = application._xt_paths_with_sources("general")
@@ -596,7 +558,7 @@ conn.commit()
 conn.close()
 db.set_current_site("SCN2")
 fc = client(SITE2)
-anchor = {"back": "/ld-management/cross-training?tab=model", "anchor": "why-pack-early"}
+anchor = {"back": "/ld-management/cross-training?tab=model&mview=standards", "anchor": "why-pack-early"}
 r = fc.post("/ld-management/cross-training/model/feedback",
             data=dict(anchor, decision="disagree", process="Pack", shift="early", reason="", reason_kind=""),
             follow_redirects=True)
@@ -648,8 +610,9 @@ with am.session_transaction() as sess:
 r = am.post("/ld-management/cross-training/model/feedback", data=dict(anchor, decision="agree", process="Pack", shift="early"))
 check("an area manager cannot give feedback", r.status_code in (302, 403))
 db.set_current_site("SCN2")
-html = c.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
-check("on sample data, feedback is off and says why", "Feedback is off on sample data" in html and 'name="decision"' not in html)
+html = c.get("/ld-management/cross-training?tab=model&mview=standards&sample=1", follow_redirects=True).get_data(as_text=True)
+check("the sample workspace is labeled and offers no operational feedback submission",
+      "Sample data uses invented qualifications" in html and 'name="decision"' not in html)
 
 # What the explanation model is given: on a real-site view, the feedback,
 # notes, rules and track record all travel with the changes.
@@ -705,9 +668,9 @@ def stub(body):
 
 
 bedrock_client.set_transport(stub)
-html = c.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
-check("with a model, the page says the AI is making its recommendations and asks for them",
-      "The AI is working on" in html and "/model/standards-predict" in html)
+html = c.get("/ld-management/cross-training?tab=model&mview=standards&sample=1", follow_redirects=True).get_data(as_text=True)
+check("with a model, the workspace offers consultation on the selected standard",
+      "Sample standards by shift" in html and "Get Claude’s recommendation" in html)
 r = c.get("/ld-management/cross-training/model/standards-explain?sample=1")
 data = r.get_json()
 check("the explain endpoint fills the reasons", data["status"] == "ok" and data["slots"], data.get("status"))
@@ -862,10 +825,10 @@ def clear_predictions():
 
 
 clear_predictions()
-html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
-check("with no recommendations stored, the page says the AI is working on them and asks for them",
-      "The AI is working on" in html and "/model/standards-predict" in html)
-data = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
+html = pc.get("/ld-management/cross-training?tab=model&mview=standards&sample=1&basis=forecast", follow_redirects=True).get_data(as_text=True)
+check("recommendations appear without waiting on the legacy bulk endpoint",
+      "xtw-verdict" in html and "/model/standards-predict" not in html)
+data = pc.get("/ld-management/cross-training/model/standards-predict?sample=1&basis=forecast").get_json()
 sent = predict_payloads[-1] if predict_payloads else {"context": {}, "standards": []}
 check("the endpoint asks the model about every standard, in batches, and stores the answers",
       data.get("status") == "ok" and data["stored"] > 16 and data["pending"] == 0 and len(predict_payloads) >= 2, data)
@@ -874,23 +837,18 @@ check("the model is told the season, the training hours, the policies and why sh
       and sent["context"].get("train_hours_default") == db.get_xt_cost_model()["default_train_hours"]
       and all("home_only" in st and "options" in st and "curve" in st and "replay" in st for st in sent["standards"])
       and "site_answers" in sent["context"] and any(st.get("shift_outcomes") for st in sent["standards"]))
-html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
-check("then the page leads with the AI: its recommendation in the grid, the overview and the Why panel",
-      "Recommendations by the AI" in html and "AI: " in html and 'class="xs-ai-tag"' in html
-      and "AI recommends" in html and "The replay's check" in html and "The AI is working on" not in html)
-check("with the replay's answer kept beside each as the check", "Replay: " in html and "Checked on the replay" in html)
+html = pc.get("/ld-management/cross-training?tab=model&mview=standards&sample=1&basis=forecast", follow_redirects=True).get_data(as_text=True)
+check("the workspace offers a fresh, scoped consultation", "Get Claude’s recommendation" in html
+      and "/model/standards-predict" not in html)
 homes = [st for st in sent["standards"] if st["home_only"]]
 check("a pick that breaks a staffing policy is refused, and the replay's recommendation is shown there",
       (not homes) or "the AI's pick broke a staffing policy" in html)
 check("a sentence with an invented figure is dropped", data["dropped"] >= 1 and "31337" not in html)
 check("no login leaves the server", not any("smp0" in json.dumps(x) for x in predict_payloads))
 asked = len(predict_payloads)
-again = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
+again = pc.get("/ld-management/cross-training/model/standards-predict?sample=1&basis=forecast").get_json()
 check("nothing is asked again while the evidence has not changed", again["stored"] == 0 and again["pending"] == 0
       and len(predict_payloads) == asked, again)
-link = __import__("re").findall(r'href="(/ld-management/cross-training/model/standard\?[^"]+)"', html)
-page = pc.get(link[0].replace("&amp;", "&")).get_data(as_text=True) if link else ""
-check("the evidence page leads with the AI's recommendation too", "AI recommends" in page or "AI's pick was refused" in page)
 # The load balancer cuts a request at sixty seconds. Two rounds of calls
 # after a cold replay ran past it in production (1 Dec), so a request now
 # sends one round and returns inside its budget, dropping what is late;
@@ -908,26 +866,26 @@ def slow_stub(body):
 bedrock_client.set_transport(slow_stub)
 application.XT_PREDICT_BUDGET = 1.0
 application._XT_PREDICT_BATCH_NOW[0] = 16
-pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True)      # warm the replay
+pc.get("/ld-management/cross-training?tab=model&mview=standards&sample=1&basis=forecast", follow_redirects=True)      # warm the replay
 t0 = _time.monotonic()
-slow = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
+slow = pc.get("/ld-management/cross-training/model/standards-predict?sample=1&basis=forecast").get_json()
 took = _time.monotonic() - t0
 check("a model slower than the budget does not hold the request past it",
       took < 2.5 and slow["stored"] == 0 and slow["status"] == "timeout" and slow["pending"] > 0, (round(took, 2), slow))
 check("and the page is told to try again, with half the batch",
       slow.get("retry") is True and application._XT_PREDICT_BATCH_NOW[0] == 8, (slow, application._XT_PREDICT_BATCH_NOW))
-html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
-check("and the page retries on 'retry' rather than giving up", "data.retry && retries < 3" in html)
+html = pc.get("/ld-management/cross-training?tab=model&mview=standards&sample=1&basis=forecast", follow_redirects=True).get_data(as_text=True)
+check("the workspace keeps a path decision visible during legacy endpoint retries", "xtw-verdict" in html)
 bedrock_client.set_transport(predict_stub)
 application.XT_PREDICT_BUDGET = budget
-quick = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
+quick = pc.get("/ld-management/cross-training/model/standards-predict?sample=1&basis=forecast").get_json()
 check("a round that makes it stores its answers and grows the batch back",
       quick["stored"] == 24 and application._XT_PREDICT_BATCH_NOW[0] == 10, (quick, application._XT_PREDICT_BATCH_NOW))
 application._XT_PREDICT_BATCH_NOW[0] = batch_now
 clear_predictions()
 bedrock_client.set_transport(lambda body: (_ for _ in ()).throw(RuntimeError("down")))
-data = pc.get("/ld-management/cross-training/model/standards-predict?sample=1").get_json()
-html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
+data = pc.get("/ld-management/cross-training/model/standards-predict?sample=1&basis=forecast").get_json()
+html = pc.get("/ld-management/cross-training?tab=model&mview=standards&sample=1&basis=forecast", follow_redirects=True).get_data(as_text=True)
 check("when the model is down nothing is stored, nothing errors, and the replay's recommendations stand",
       data["status"] == "error" and data["stored"] == 0 and "Standards by shift" in html)
 clear_predictions()
@@ -988,7 +946,7 @@ html = pc.get("/ld-management/cross-training?tab=model&mview=config&sample=1",
              follow_redirects=True).get_data(as_text=True)
 check("the policies are on the page for everyone, with a rule naming nothing flagged as doing nothing",
       'id="xs-policies"' in html and "home team only" in html.lower() and "not in the data" in html)
-with application.application.test_request_context("/ld-management/cross-training?tab=model"):
+with application.application.test_request_context("/ld-management/cross-training?tab=model&mview=standards"):
     view = {"policy_rules": application._xt_policy_rules("SPP = Pack Singles\nRebin = home"), "sample": False,
             "settings": {"policy_text": ""}, "departments": [], "policy_processes": []}
     readonly = application.render_template("_xt_policies.html", v=view, can_manage_xt=False)
@@ -1164,25 +1122,20 @@ digests = {subprocess.run([sys.executable, "-c", code], capture_output=True, tex
 check("the sample is the same in every web worker (it once followed the hash seed)", len(digests) == 1, digests)
 
 print("\n9. The overview, the evidence page and the Configuration tab")
-html = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
+html = pc.get("/ld-management/cross-training?tab=model&mview=standards&sample=1&basis=history", follow_redirects=True).get_data(as_text=True)
 import re as _re
-links = [x.replace("&amp;", "&") for x in _re.findall(r'class="xs-rec[^"]*" href="([^"]+)"', html)]
-check("the standards path overview is on the model tab with recommended targets as links",
-      'id="xs-overview"' in html and len(links) >= 10 and "Cross-training to Inbound" in html, len(links))
-html2 = pc.get("/ld-management/cross-training?tab=model&mview=config&sample=1", follow_redirects=True).get_data(as_text=True)
-back = pc.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).get_data(as_text=True)
-check("after opening Configuration, the Standards tab still opens Standards (the view is not remembered as a filter)",
-      'id="xs-overview"' in back and '<h2 class="xs-title">Configuration' not in back)
-check("and the configuration is no longer on it", 'id="xs-config"' not in html and 'id="xs-policies"' not in html
-      and "mview=config" in html)
-r = pc.get(links[0])
-page = r.get_data(as_text=True)
-cell_id = _re.search(r"cell=([^&]+)", links[0]).group(1)
-check("a recommendation opens its full argument: verdict, evidence, curve, every shift, alternatives, context",
-      r.status_code == 200 and all(x in page for x in ("The argument", "How coverage rises with the target",
-                                                         "Why shifts met plan, or did not", "Every replayed shift",
-                                                         "What it was judged under")), r.status_code)
-check("one row per replayed shift", page.count("<tr class=") >= 8, page.count("<tr class="))
+links = [x.replace("&amp;", "&") for x in _re.findall(r'class="xtw-cell[^"]*" href="([^"]+)"', html)]
+check("the standards overview links to individual path shifts", "xtw-table" in html and len(links) >= 10, len(links))
+pc.get("/ld-management/cross-training?tab=model&mview=config&sample=1", follow_redirects=True)
+back = pc.get("/ld-management/cross-training?tab=model&mview=standards&sample=1", follow_redirects=True).get_data(as_text=True)
+check("after opening Configuration, the Standards workspace still opens directly", "xtw-table" in back
+      and '<h2 class="xs-title">Configuration' not in back)
+check("configuration controls are on the settings view", 'id="xs-config"' not in html and "mview=config" in html)
+if links:
+    r = pc.get(links[0], follow_redirects=True)
+    page = r.get_data(as_text=True)
+    check("a selected path shift opens its evidence and assumptions", r.status_code == 200 and
+          all(x in page for x in ("xtw-verdict", "Source capacity available", "Assumptions and limits")))
 check("an unknown standard goes back to the tab with a reason",
       "not in the current evaluation" in pc.get("/ld-management/cross-training/model/standard?cell=nothing%7Cearly&sample=1",
                                                 follow_redirects=True).get_data(as_text=True))

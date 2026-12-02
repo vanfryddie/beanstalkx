@@ -1,0 +1,22 @@
+{% macro number(value) -%}
+  {{ '{:,.1f}'.format(value).removesuffix('.0') if value is not none else '—' }}
+{%- endmacro %}
+{% macro option_text(choice) -%}
+  {{ choice.label }}
+  {%- if choice.action == 'hire' %} · +{{ choice.hire }} in {{ choice.source }}
+  {%- elif choice.action in ('switch', 'add') %} · {{ choice.source }} {{ choice.target }}
+  {%- elif choice.action in ('increase', 'decrease', 'remove') %} · {{ choice.target }}
+  {%- elif choice.action in ('fill', 'train_home') and choice.new_trainees %} · {{ choice.new_trainees }} to train
+  {%- endif %}
+{%- endmacro %}
+{% macro option_details(choice) -%}
+  {% if choice.route_targets and choice.action in ('increase', 'decrease', 'switch', 'add', 'fill', 'train_home') %}
+  {{ choice.route_targets.items() | map('join', ' ') | join(' · ') }}.
+  {% endif %}
+  {% if choice.new_trainees and choice.action in ('increase', 'switch', 'add', 'fill', 'train_home') %}
+  {{ choice.new_trainees }} to train · {{ number(choice.training_hours) }} training h{% if choice.cost %} · {{ number(choice.cost) }} estimated labour cost{% endif %}.
+  {% endif %}
+  {% if choice.action == 'hire' %}
+  {{ number(choice.added_hours_per_worked_shift) }} added labour h per worked shift{% if choice.added_cost_per_worked_shift %} · {{ number(choice.added_cost_per_worked_shift) }} estimated labour cost per worked shift{% endif %}.
+  {% endif %}
+{%- endmacro %}

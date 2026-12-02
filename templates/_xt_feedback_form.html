@@ -3,30 +3,34 @@
         {% if can_manage_xt and v.sample %}
         <p class="xs-fb-past">Feedback is off on sample data — it would teach the real site about invented people.</p>
         {% elif can_manage_xt %}
-        {% set predicted = c.ai.coverage if c.ai_leads else (c.alternative.coverage if c.verdict == 'switch' and c.alternative else c.best_coverage) %}
-        {% set proposed = c.ai.target if c.ai_leads else c.new_target %}
+        {% set option = review.recommendation if review else none %}
+        {% set current_sources = review.defined_sources if review else c.sources %}
+        {% set predicted = option.coverage if option else (c.ai.coverage if c.ai_leads else (c.alternative.coverage if c.verdict == 'switch' and c.alternative else c.best_coverage)) %}
+        {% set proposed = option.target if option else (c.ai.target if c.ai_leads else c.new_target) %}
+        {% set feedback_item = review or c %}
+        {% set applied_sources = (option.route_targets | list) if option else ([c.ai.source] if c.ai_leads and c.ai.source else ((c.alternative and c.verdict == 'switch') and [c.alternative.department] or c.sources)) %}
         <details class="xs-fb"><summary>Your call</summary>
           <form method="POST" action="{{ url_for('xt_feedback_save') }}">
             <input type="hidden" name="back" value="{{ request.full_path }}">
-            <input type="hidden" name="anchor" value="why-{{ c.id | replace('|', '-') | replace(' ', '_') }}">
-            <input type="hidden" name="process" value="{{ c.process }}">
-            <input type="hidden" name="shift" value="{{ c.shift }}">
+            <input type="hidden" name="anchor" value="why-{{ feedback_item.id | replace('|', '-') | replace(' ', '_') }}">
+            <input type="hidden" name="process" value="{{ feedback_item.process }}">
+            <input type="hidden" name="shift" value="{{ feedback_item.shift }}">
             <input type="hidden" name="basis" value="{{ v.basis }}">
-            <input type="hidden" name="verdict" value="{{ ('ai:' ~ c.ai.action) if c.ai_leads else c.verdict }}">
-            <input type="hidden" name="current_target" value="{{ c.target }}">
+            <input type="hidden" name="verdict" value="{{ option.action if option else (('ai:' ~ c.ai.action) if c.ai_leads else c.verdict) }}">
+            <input type="hidden" name="current_target" value="{{ feedback_item.target }}">
             <input type="hidden" name="proposed_target" value="{{ proposed if proposed is not none else '' }}">
             <input type="hidden" name="predicted_coverage" value="{{ predicted if predicted is not none else '' }}">
-            <input type="hidden" name="sources" value="{{ ([c.ai.source] if c.ai_leads and c.ai.source else ((c.alternative and c.verdict == 'switch') and [c.alternative.department] or c.sources)) | join('|') }}">
+            <input type="hidden" name="sources" value="{{ applied_sources | join('|') }}">
             <div class="xs-fb-choice">
               <label><input type="radio" name="decision" value="agree" required> Agree</label>
               <label><input type="radio" name="decision" value="disagree"> Disagree</label>
-              <label><input type="radio" name="decision" value="applied"> I've applied it</label>
+              {% if not review %}<label><input type="radio" name="decision" value="applied"> I've applied it</label>{% endif %}
             </div>
             <label class="xs-fb-field">Why <select name="reason_kind"><option value="">—</option>
               {% for k, label in v.learning.reasons.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}</select></label>
             <div class="xs-fb-lend">
               <label class="xs-fb-field">Department that cannot lend <select name="lend_department"><option value="">—</option>
-                {% for d in v.departments %}<option value="{{ d }}" {{ 'selected' if c.sources and c.sources[0] == d }}>{{ d }}</option>{% endfor %}</select></label>
+                {% for d in v.departments %}<option value="{{ d }}" {{ 'selected' if current_sources and current_sources[0] == d }}>{{ d }}</option>{% endfor %}</select></label>
               <span class="xs-fb-days">{% for wd in v.learning.weekdays %}<label><input type="checkbox" name="lend_weekday" value="{{ loop.index0 }}"> {{ wd }}</label>{% endfor %}</span>
               <label><input type="radio" name="lend_scope" value="shift" checked> this shift</label>
               <label><input type="radio" name="lend_scope" value="all"> every shift</label>

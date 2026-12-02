@@ -240,19 +240,12 @@ db.end_request_scope()
 
 print("\n9. The page")
 c = client()
-page = c.get("/ld-management/cross-training?tab=model", follow_redirects=True)
+page = c.get("/ld-management/cross-training?tab=model&mview=standards", follow_redirects=True)
 check("it renders", page.status_code == 200, str(page.status_code))
 body = page.get_data(as_text=True)
-for probe in ("Cross learning model", "What it is learning from", "What it concluded",
-              "What to do about it", "The rules it is applying", "Who carried it"):
+for probe in ("Cross-training targets", "Standards by shift", "Standard paths shown", "History"):
     check(f"it shows {probe}", probe in body)
-# A site has dozens of paths. The page leads with the ones that need a
-# decision and keeps the rest on the page as rows rather than as a
-# hundred screens of cards.
-check("it caps the cards", body.count("clm-card clm-") <= application.CLM_CARDS,
-      str(body.count("clm-card clm-")))
-check("and still accounts for every path",
-      "The other" in body or body.count("clm-card clm-") == len(model["rows"]))
+check("the standards workspace omits legacy process cards", "clm-card clm-" not in body)
 for period in ("week", "month", "quarter"):
     check(f"the {period} view renders",
           c.get(f"/ld-management/cross-training?tab=model&period={period}",
@@ -265,7 +258,7 @@ print("\n10. Setting the plan")
 viewer = client("am000000", "am")
 check("an area manager does not get the tab",
       "Cross learning model" not in
-      viewer.get("/ld-management/cross-training?tab=model",
+      viewer.get("/ld-management/cross-training?tab=model&mview=standards",
                  follow_redirects=True).get_data(as_text=True))
 check("nor set the plan",
       viewer.post("/ld-management/cross-training/model/plan",

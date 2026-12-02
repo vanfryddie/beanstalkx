@@ -400,3 +400,31 @@ In Elastic Beanstalk → your environment → **Configuration** → **Updates, m
 Until both are set, admins see a "Security:" banner at the top of every page.
 The manual login form is off in production.
 
+
+## Historical review in Standards & evidence
+
+**Cross Training → Cross Learning Model** shows approved and internal standards
+by shift. Live trained counts and targets match the Standards tab for the same
+standard set. Select a path and shift to see its recommendation and evidence,
+including the roster check. The review holds the configured target if the
+roster and Standards counts disagree.
+
+Pack Singles includes SM1, SM2, and SM MIX. An associate trained on more than
+one counts once per shift. The review combines the jobs' operating history
+and uses any reported process total for that shift to avoid double counting.
+The replay uses recorded attendance, protects donor workload and other
+recorded loans, and tests whether changing a target or increasing qualified
+home headcount clears the configured coverage threshold.
+
+The current data feeds supply the evidence as they refresh. Where there is
+no planned unit volume, the review labels completed units and requires
+longer history plus a 10% volume stress test before suggesting a cut.
+Each recommendation varies one configured path and shift while holding the
+other configured source pools at current qualification levels. Review the
+combined impact before adopting multiple changes.
+
+**Get Claude’s recommendation** runs a second review on the selected path
+and shift. Managers can also enter a specific question. Bedrock receives
+historical aggregates, calculated options, and recent structured feedback.
+LDIS validates the option and uses its calculated target, training hours,
+and coverage. The existing model profile and IAM setup apply.
