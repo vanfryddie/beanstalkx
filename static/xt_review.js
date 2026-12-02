@@ -2,7 +2,7 @@ document.querySelectorAll('[data-xt-review]').forEach((button) => {
   button.addEventListener('click', async () => {
     const panel = button.nextElementSibling;
     button.disabled = true;
-    panel.textContent = 'Claude is reviewing the calculated options…';
+    panel.textContent = 'LDOC is reviewing the calculated options…';
     try {
       const response = await fetch(button.dataset.xtReview, { credentials: 'same-origin' });
       const result = await response.json();
@@ -10,7 +10,7 @@ document.querySelectorAll('[data-xt-review]').forEach((button) => {
       const pick = result.choice;
       const heading = document.createElement('strong');
       const routes = Object.entries(pick.route_targets).map(([name, count]) => name + ' ' + count);
-      heading.textContent = 'Claude: ' + pick.label
+      heading.textContent = 'LDOC: ' + pick.label
         + (pick.hire ? ' · +' + pick.hire + ' in ' + pick.source : '')
         + (routes.length && !['keep', 'hold', 'fix_rate'].includes(pick.action) ? ' · ' + routes.join(', ') : '');
       panel.replaceChildren(heading);
@@ -20,7 +20,7 @@ document.querySelectorAll('[data-xt-review]').forEach((button) => {
         panel.append(line);
       }
     } catch {
-      panel.textContent = 'Claude could not return a checked review. The calculated evidence is above.';
+      panel.textContent = 'LDOC could not return a checked review. The calculated evidence is above.';
     } finally {
       button.disabled = false;
     }

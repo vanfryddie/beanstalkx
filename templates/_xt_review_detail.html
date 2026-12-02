@@ -16,7 +16,7 @@
   <p>Expected coverage on the historical replay {{ (o.coverage * 100) | round(1) }}%{% if o.tested_volume_factor and o.tested_volume_factor > 1 %} under the volume stress test{% endif %}.</p>
   {% endif %}
   {% if v.llm_enabled and (e.options | length > 1 or o.action != 'hold') %}
-  <button class="btn btn-ghost btn-sm" type="button" data-xt-review="{{ url_for('xt_labour_review', scenario=scenario, cell=review.id, weeks=v.weeks, sample='1' if v.sample else '0') }}">Review with Claude</button>
+  <button class="btn btn-ghost btn-sm" type="button" data-xt-review="{{ url_for('xt_labour_review', scenario=scenario, cell=review.id, weeks=v.weeks, sample='1' if v.sample else '0') }}">Review with LDOC</button>
   <div class="xs-why-text" role="status" aria-live="polite"></div>
   <script defer src="{{ asset('xt_review.js') }}"></script>
   {% endif %}

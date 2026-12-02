@@ -269,7 +269,7 @@ stub = reply_with({"overview": "Most targets sit away from the work.",
 bedrock_client.set_transport(stub)
 html = c.get("/ld-management/cross-training?tab=model&mview=standards", follow_redirects=True).get_data(as_text=True)
 check("an on-demand consultation appears once a model is configured",
-      "Get Claude’s recommendation" in html and "/model/standard-consult" in html and not stub.calls)
+      "Get LDOC’s recommendation" in html and "/model/standard-consult" in html and not stub.calls)
 r = c.get("/ld-management/cross-training/model/explain?period=month")
 data = r.get_json()
 check("the explain endpoint fills slots", r.status_code == 200 and data["status"] == "ok" and data["slots"], data.get("status"))

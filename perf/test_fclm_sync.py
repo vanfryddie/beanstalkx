@@ -928,7 +928,10 @@ check("those are listed for a choice, with the jobs they could be",
       and "staffing policies" in pending["Rebin"]["where"], pending)
 c = client()
 page = c.get("/ld-management/settings?tab=data").get_data(as_text=True)
-check("the Data Upload tab asks for them, all on one form", 'id="fclm-rename"' in page and page.count('name="new_') == 3)
+# The rename section was taken off Data Upload at the site's request (2 Dec);
+# the save itself is still tested through its route.
+check("the Data Upload tab no longer carries the rename section", 'id="fclm-rename"' not in page
+      and "Every process name in LDIS is the SQL" not in page)
 form = {"rename_rows": "3"}
 for i, name in enumerate(sorted(pending)):
     form[f"old_{i}"] = name
@@ -946,9 +949,7 @@ check("one save renames every choice everywhere: standards, internal targets, st
       and "dept:Ship Dock = home" in policies, (targets, internal, policies))
 check("a department is not a process: the policy's departments keep their names",
       "= Pack Singles" in policies and "= Chutings" in policies)
-check("after which every name in LDIS is the SQL's, and the page says so",
-      not db.sql_rename_status()["pending"]
-      and "Every process name in LDIS is the SQL" in c.get("/ld-management/settings?tab=data").get_data(as_text=True))
+check("after which every name in LDIS is the SQL's", not db.sql_rename_status()["pending"])
 r = c.post("/fclm/rename", data={"rename_rows": "1", "old_0": "RSP - Stow", "new_0": "Not A Job"}, follow_redirects=True)
 check("a name that is not a job in the SQL is refused", "Not A Job is not a job in the SQL" in r.get_data(as_text=True))
 conn = db.get_db()

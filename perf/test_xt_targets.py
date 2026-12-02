@@ -141,7 +141,7 @@ def routes():
               and "Lower target to 3" in page and "Internal Pick" in page and "Internal cross-training standards" in page
               and "Planned volume &amp; scenarios" not in page and "Assumptions and limits" in page)
         check("the selected route renders the consultation control using its exact standard ID",
-              'name="xt_path" value="21"' in page and "Get Claude’s recommendation" in page)
+              'name="xt_path" value="21"' in page and "Get LDOC’s recommendation" in page)
         req = {"scenario": "general", "xt_path": "21", "xt_shift": SH, "sample": "0",
                "weeks": "8", "question": "Can the source pool be smaller?"}
         response = client.post(CONSULT, json=req)

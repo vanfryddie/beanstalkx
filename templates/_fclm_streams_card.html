@@ -6,48 +6,6 @@
     every save. -#}
 {% set rows = fclm_streams or [] %}
 {% set rn = fclm_rename %}
-{% if rn %}
-<section class="fsync fsync-rename" id="fclm-rename">
-  {% if rn.pending %}
-  <strong>{{ rn.pending | length }} process name{{ 's' if rn.pending | length != 1 }} in LDIS {{ 'is' if rn.pending | length == 1 else 'are' }} not the SQL's yet</strong>
-  <p class="xi-note">Process names throughout LDIS are the labour tool's SQL job names. These are still older names, and no
-    single job fits them — some are several jobs in the SQL (Pack Singles is four), some none. Choose the job for each
-    and save once: it is renamed everywhere it is stored, and trained status follows. A name that is several jobs
-    (Pack Singles) is made by giving those streams the same "Counts as process" in the stream table below.
-    Leave one on “—” to decide later.</p>
-  <form method="POST" action="{{ url_for('fclm_rename_save') }}">
-    <input type="hidden" name="rename_rows" value="{{ rn.pending | length }}">
-    <div class="dash-table-scroll">
-      <table class="xm-table fsync-rename-table">
-        <thead><tr><th scope="col">LDIS name now</th><th scope="col">Used in</th><th scope="col">Becomes the SQL's job</th></tr></thead>
-        <tbody>
-          {% for p in rn.pending %}
-          <tr>
-            <th scope="row">{{ p.name }}<input type="hidden" name="old_{{ loop.index0 }}" value="{{ p.name }}"></th>
-            <td class="xi-dim">{{ p.where | join(', ') }}</td>
-            <td><select name="new_{{ loop.index0 }}" aria-label="SQL job for {{ p.name }}">
-                <option value="">—</option>
-                {% if p.candidates %}<optgroup label="Likely">{% for j in p.candidates %}<option value="{{ j }}">{{ j }}</option>{% endfor %}</optgroup>{% endif %}
-                {% if rn.labels %}<optgroup label="Processes in the stream table">{% for g in rn.labels %}<option value="{{ g }}">{{ g }}</option>{% endfor %}</optgroup>{% endif %}
-                <optgroup label="Every job in the SQL">{% for j in rn.jobs %}<option value="{{ j }}">{{ j }}</option>{% endfor %}</optgroup>
-              </select></td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-    <div class="xc-actions"><button class="btn btn-gold btn-sm" type="submit">Rename all chosen</button></div>
-  </form>
-  {% else %}
-  <strong>Every process name in LDIS is the SQL's.</strong>
-  {% endif %}
-  {% if rn.log %}
-  <details class="xs-q-done"><summary>Renamed so far ({{ rn.log | length }})</summary>
-    <ul>{% for e in rn.log | reverse %}<li>{{ e['from'] }} → <strong>{{ e['to'] }}</strong> <span class="xi-dim">{{ (e.at or '')[:10] }}{% if e.by %} · {{ e.by }}{% endif %}</span></li>{% endfor %}</ul>
-  </details>
-  {% endif %}
-</section>
-{% endif %}
 <details class="fsync fsync-streams" id="fclm-streams" {{ 'open' if fclm_unmapped }}>
   <summary><strong>FCLM streams → processes</strong>
     <span class="xi-dim">{{ rows | length }} streams in {{ rows | map(attribute='process') | unique | list | length }} processes,

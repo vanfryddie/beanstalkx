@@ -140,9 +140,9 @@ def routes():
         assert b"mview=labour" not in legacy_url.data and b">Labour planning</a>" not in legacy_url.data
         print("  PASS  the former tab opens the approved standards workspace")
         detail = client.get("/ld-management/cross-training/model/standard?cell=pack+singles%7Cearly")
-        assert detail.status_code == 200 and b"Review with Claude" in detail.data
+        assert detail.status_code == 200 and b"Review with LDOC" in detail.data
         assert b"Avg. units / shift" in detail.data and b"I've applied it" not in detail.data
-        print("  PASS  the standard detail shows historical evidence and Claude review")
+        print("  PASS  the standard detail shows historical evidence and LDOC review")
         new_path = client.get("/ld-management/cross-training/model/standard?cell=receive+work%7Cearly")
         assert new_path.status_code == 302  # Receive is absent from this fixture.
         new_path = client.get("/ld-management/cross-training/model/standard?cell=pick+work%7Cearly")
@@ -150,13 +150,13 @@ def routes():
         print("  PASS  a process with history and no configured standard opens in the same detail view")
         pick = client.get(route).get_json()
         assert pick["status"] == "ok" and pick["choice"]["target"] == 3, pick
-        print("  PASS  Claude selects a checked option using aggregate evidence")
+        print("  PASS  LDOC selects a checked option using aggregate evidence")
         bedrock.clear_cache()
         assert client.get(route).get_json()["status"] == "unchecked"
-        print("  PASS  Claude cannot invent an option")
+        print("  PASS  LDOC cannot invent an option")
         denied = app.app.test_client()
         assert denied.get(route).status_code == 401
-        print("  PASS  the Claude review requires authorization")
+        print("  PASS  the LDOC review requires authorization")
         bedrock.set_transport(None)
 
 

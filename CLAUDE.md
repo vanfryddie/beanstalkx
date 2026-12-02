@@ -246,6 +246,9 @@ feeds it an invented site for the **Sample data** toggle.
   also given as the whole percentage that reaches it (`pct_for`, rounded
   up), in the grid, the evidence and the AI's labels. The model is told
   the share. Internal targets are counts and stay counts.
+- **The model is called LDOC on every page**, never by the model's own
+  name (2 Dec, the site's call): "Get LDOC's recommendation", "Review
+  with LDOC". Pages that say "the AI" generically still do.
 - **Modules added on 2 Dec** (`xt_labour`, `xt_targets`, `xt_processes`):
   the target workspace and review screens, path-level replay of
   configured standards, and the SM family rolled up as Pack Singles for
@@ -357,8 +360,11 @@ holds a Midway session.
     (`rename_processes`). That covers standards, internal targets,
     ambassador processes, training costs, policies, scenarios, feedback,
     stored volume and owner answers. A name that is several jobs (Pack
-    Singles is four) or none waits for a manager's choice on Data Upload
-    (`/fclm/rename`, one save).
+    Singles is four) or none waits for a manager's choice
+    (`/fclm/rename`, one save). Its section on Data Upload was removed
+    at the site's request (2 Dec); the route and `sql_rename_status`
+    remain, and the streams card reads its background progress from the
+    latter.
   - **Several streams make one process through the stream table alone**:
     give them the same "Counts as process" and their hours and units are
     summed under it (Pack Singles = SM MIX, SP - SM1, SP - SM2). Such a

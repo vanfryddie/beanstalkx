@@ -670,7 +670,7 @@ def stub(body):
 bedrock_client.set_transport(stub)
 html = c.get("/ld-management/cross-training?tab=model&mview=standards&sample=1", follow_redirects=True).get_data(as_text=True)
 check("with a model, the workspace offers consultation on the selected standard",
-      "Sample standards by shift" in html and "Get Claude’s recommendation" in html)
+      "Sample standards by shift" in html and "Get LDOC’s recommendation" in html)
 r = c.get("/ld-management/cross-training/model/standards-explain?sample=1")
 data = r.get_json()
 check("the explain endpoint fills the reasons", data["status"] == "ok" and data["slots"], data.get("status"))
@@ -838,7 +838,7 @@ check("the model is told the season, the training hours, the policies and why sh
       and all("home_only" in st and "options" in st and "curve" in st and "replay" in st for st in sent["standards"])
       and "site_answers" in sent["context"] and any(st.get("shift_outcomes") for st in sent["standards"]))
 html = pc.get("/ld-management/cross-training?tab=model&mview=standards&sample=1&basis=forecast", follow_redirects=True).get_data(as_text=True)
-check("the workspace offers a fresh, scoped consultation", "Get Claude’s recommendation" in html
+check("the workspace offers a fresh, scoped consultation", "Get LDOC’s recommendation" in html
       and "/model/standards-predict" not in html)
 homes = [st for st in sent["standards"] if st["home_only"]]
 check("a pick that breaks a staffing policy is refused, and the replay's recommendation is shown there",

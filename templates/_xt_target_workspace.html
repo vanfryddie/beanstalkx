@@ -123,13 +123,13 @@
         <form data-xt-consult action="{{ url_for('xt_standard_consult') }}" method="POST">
           <input type="hidden" name="scenario" value="{{ w.scenario }}"><input type="hidden" name="sample" value="{{ '1' if w.sample else '0' }}">
           <input type="hidden" name="weeks" value="{{ w.weeks }}"><input type="hidden" name="xt_path" value="{{ p.path_id }}"><input type="hidden" name="xt_shift" value="{{ p.shift }}">
-          <label for="xtw-question">Question for Claude <span class="xtw-muted">(optional)</span></label>
+          <label for="xtw-question">Question for LDOC <span class="xtw-muted">(optional)</span></label>
           <textarea id="xtw-question" name="question" rows="2" maxlength="500" placeholder="What would justify lowering this target?"></textarea>
-          <button type="submit" class="xtw-button xtw-primary">Get Claude’s recommendation</button>
+          <button type="submit" class="xtw-button xtw-primary">Get LDOC’s recommendation</button>
         </form>
         <div class="xtw-answer" role="status" aria-live="polite"></div>
         {% else %}
-        <p>Connect an Amazon Bedrock model to enable Claude’s review of these options.</p>
+        <p>Connect an Amazon Bedrock model to enable LDOC’s review of these options.</p>
         {% endif %}
       </section>
       <section class="xtw-evidence" aria-labelledby="xtw-evidence-title">

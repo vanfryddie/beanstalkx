@@ -4,7 +4,7 @@ document.querySelectorAll('[data-xt-consult]').forEach((form) => {
     const button = form.querySelector('button');
     const output = form.nextElementSibling;
     button.disabled = true;
-    output.textContent = 'Claude is reviewing this path…';
+    output.textContent = 'LDOC is reviewing this path…';
     try {
       const response = await fetch(form.action, {
         method: 'POST',
