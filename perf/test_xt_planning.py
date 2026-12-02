@@ -1147,6 +1147,28 @@ check("and Insights shows veteran and cross-trainee rates per process",
       "Rates per process" in pc.get("/ld-management/cross-training?tab=insights",
                                     follow_redirects=True).get_data(as_text=True))
 
+print("\n9b. Targets that are a share of headcount")
+# Standards are set as a percentage of their sources' headcount on the
+# shift. The replay recommended counts only, and a manager edits the
+# percentage; a count alone could not be typed in, and did not follow
+# headcount when it moved.
+pr = X.evaluate(world(vets=4), [{"process": "Pack", "shift": "early", "target": 1, "pct": 0.1, "headcount": 10,
+                                 "source_departments": ["Pick"], "label": "Pick to Pack"}], {})
+pc_cell = pr["cells"][("Pack", "early")]
+check("a percentage standard's recommendation is stated as the share that reaches it",
+      pc_cell["verdict"] == "increase" and pc_cell["pct"] == 0.1 and pc_cell["headcount"] == 10
+      and pc_cell.get("new_pct") == 0.3 and pc_cell.get("new_pct_target") == 3, (pc_cell["verdict"], pc_cell.get("new_pct")))
+check("and the evidence says what the share is now and what it becomes",
+      any("10% of the 10 people in its sources on earlys, which is 1. 3 is 30% of them" in x for x in pc_cell["evidence"]),
+      pc_cell["evidence"])
+top, line = application._xt_cell_text(pc_cell, 0.95)
+check("the grid shows both the count and the share", "1 (10%)" in top and "Increase to 3 (30% of 10)" in line, (top, line))
+check("a share is rounded up, so it never delivers fewer than asked",
+      X.pct_for(7, 30) == 0.24 and round(30 * 0.24) >= 7 and X.pct_for(1, 3) == 0.34 and X.pct_for(5, 0) is None)
+fixed = X.evaluate(world(vets=4), [{"process": "Pack", "shift": "early", "target": 1, "source_departments": ["Pick"],
+                                    "label": "Pick to Pack"}], {})["cells"][("Pack", "early")]
+check("a fixed-count target stays a count", fixed.get("new_pct") is None and "%" not in application._xt_cell_text(fixed, .95)[0])
+
 print("\n10. Questions that build the context")
 slow = world(vets=4, xt_units=500)
 paths = [{"process": "Pack", "shift": "early", "target": 2, "source_departments": ["Pick"]}]

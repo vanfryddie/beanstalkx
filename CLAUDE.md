@@ -240,6 +240,17 @@ feeds it an invented site for the **Sample data** toggle.
   nine million times on a cold load. The forecast table and labour mix
   are kept with the prepared data, and the paths are built once per
   request.
+- **Standards are a share of headcount** (`pct` × the sources'
+  headcount on the shift, `_xt_shift_counts`). Paths carry `pct` and
+  `headcount`; a recommendation on a cell resting on one such path is
+  also given as the whole percentage that reaches it (`pct_for`, rounded
+  up), in the grid, the evidence and the AI's labels. The model is told
+  the share. Internal targets are counts and stay counts.
+- **Modules added on 2 Dec** (`xt_labour`, `xt_targets`, `xt_processes`):
+  the target workspace and review screens, path-level replay of
+  configured standards, and the SM family rolled up as Pack Singles for
+  reporting. `perf/test_xt_labour.py` and `perf/test_xt_targets.py`
+  cover them.
 - **A standard may name its process's own department** ("Chutings into
   AFE - Induct"). Those people are veterans and lend nothing, but they
   are who it counts: `trained_now` includes them, and a standard whose
@@ -315,6 +326,14 @@ holds a Midway session.
   replaced by a pasted CSV or the tool's SQL).
   - The name alone is not enough: "Scan Packages" is OBPS under one path
     and VRET packing under another.
+  - **The stream map alone attributes hours** (`_fclm_process_for`): by
+    path and function id, else by path and function name (rows read
+    before the reader sent ids store the name in the id's place). Two
+    older name-only maps stood behind it and still carried names like
+    "Stow Each Nike", so rows the map missed by id went to processes no
+    standard used and people looked untrained (2 Dec). A row the map does
+    not cover keeps FCLM's function name and is listed as unmapped. A
+    name the map gives two processes under one path matches neither.
   - The sync reads every path the map names (`fclm_read_processes`). The
     built-in list had none of the Ship Dock paths, so those standards
     showed no volume.
@@ -332,8 +351,10 @@ holds a Midway session.
     Singles is four) or none waits for a manager's choice on Data Upload
     (`/fclm/rename`, one save).
   - **A process can be several jobs** (`fclm_process_groups`: Pack Singles
-    is SM MIX, SP - SM1 and SP - SM2). Every stream of a group's jobs
-    counts as the group, and its name is as valid as a job's
+    is SM MIX, SP - SM1 and SP - SM2), or whole FCLM paths (members
+    written `path:<id>`). Every stream of a group's jobs or paths counts
+    as the group, hours and units summed (`group_streams`; a stream two
+    groups claim is refused), and its name is as valid as a job's
     (`process_names_allowed`). Saving renames stored names at once and
     re-attributes history in the background (`reapply_fclm_streams_async`,
     also used by the stream-map save): a season took about twenty

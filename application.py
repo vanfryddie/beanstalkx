@@ -3764,7 +3764,7 @@ def _xt_defined_paths(scenario):
                 "kind": "standard", "id": standard["id"], "key": standard["key"], "group": standard.get("group"),
                 "label": standard["label"], "process": process_by_id.get(standard["id"]),
                 "shift": shift, "target": state["target"], "trained": state["actual"],
-                "gap": state["gap"], "headcount": state["headcount"],
+                "gap": state["gap"], "headcount": state["headcount"], "pct": state.get("pct"),
                 "expiring": len(state.get("expiring_records") or []),
             })
     for direction, rows in (db.get_internal_xt_overview() or {}).items():
@@ -3775,7 +3775,7 @@ def _xt_defined_paths(scenario):
                     "label": row["label"], "process": row.get("target_process"),
                     "source_departments": [row["source_dept"]] if row.get("source_dept") else [],
                     "shift": shift, "target": state["target"], "trained": state["actual"],
-                    "gap": state["gap"], "headcount": state["headcount"],
+                    "gap": state["gap"], "headcount": state["headcount"], "pct": state.get("pct"),
                     "expiring": len(state.get("expiring_records") or []),
                     "direction": direction,
                 })
@@ -5397,6 +5397,15 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
     return _XT_PREP_CACHE[key]
 
 
+def _xt_pct_note(cell):
+    """" (12% of headcount)" where the standard is a share of its sources'
+    headcount: the number a manager changes is the percentage, not the
+    count, so a recommendation says both."""
+    if cell.get("new_pct") is None:
+        return ""
+    return f" ({cell['new_pct'] * 100:g}% of {cell['headcount']})"
+
+
 def _xt_cell_text(cell, bar):
     """The two lines a grid cell shows."""
     sources = " + ".join(cell.get("sources") or []) or "no source"
@@ -5404,11 +5413,11 @@ def _xt_cell_text(cell, bar):
     if verdict == "keep":
         line = f"Keep · {round(cell['coverage'] * 100)}% coverage"
     elif verdict == "increase":
-        line = f"Increase to {cell['new_target']}"
+        line = f"Increase to {cell['new_target']}{_xt_pct_note(cell)}"
     elif verdict == "decrease":
-        line = f"Decrease to {cell['new_target']}"
+        line = f"Decrease to {cell['new_target']}{_xt_pct_note(cell)}"
     elif verdict == "switch":
-        line = f"Switch to {cell['alternative']['department']} · {cell['new_target']}"
+        line = f"Switch to {cell['alternative']['department']} · {cell['new_target']}{_xt_pct_note(cell)}"
     elif verdict == "hire":
         line = f"Hire {cell.get('hire') or '?'} veterans"
     elif verdict == "hold":
@@ -5432,7 +5441,8 @@ def _xt_cell_text(cell, bar):
         line += " · shared spare"
     if cell.get("training_hours"):
         line += f" · {cell['training_hours']:g} h training"
-    return f"{sources} · {cell['target']}", line
+    now = f"{cell['target']}" + (f" ({cell['pct'] * 100:g}%)" if cell.get("pct") is not None else "")
+    return f"{sources} · {now}", line
 
 
 def _xt_change_headline(cell):
@@ -6503,6 +6513,9 @@ def _xt_predict_payload(view):
             "trained_now_by_source": c.get("trained_by_source"),
             "policy_allowed_departments": c.get("policy"), "home_only": c.get("home_only"),
             "home_standard": c.get("home_standard"), "home_trained": c.get("home_trained"),
+            # Most standards are a share of their sources' headcount on the
+            # shift: the model is told so, and its target is shown as both.
+            "target_pct_of_headcount": c.get("pct"), "source_headcount": c.get("headcount"),
             "not_allowed_by_policy": c.get("disallowed") or None,
             "replay": {"verdict": c["verdict"], "new_target": c.get("new_target"),
                        "held_from": c.get("held_from"), "hire": c.get("hire"),
@@ -6612,6 +6625,8 @@ def xt_standards_predict():
                 dropped += lost
                 checked["reasoning"] = kept[0] if kept else None
                 checked["dropped"] = lost
+                if cell.get("pct") is not None and checked.get("target") is not None:
+                    checked["pct"] = xt_planning.pct_for(checked["target"], cell.get("headcount"))
                 checked["label"] = _xt_ai_label(checked)
                 to_save.append({"cell_id": pred["id"], "item_hash": hashes[pred["id"]],
                                 "prediction": pred, "checked": checked})
@@ -6771,8 +6786,9 @@ def _xt_ai_label(p):
     if p.get("refused"):
         return "Refused"
     a, t, src = p["action"], p.get("target"), p.get("source")
-    return {"keep": f"Keep {t}", "hold": f"Hold {t}", "increase": f"Increase to {t}",
-            "decrease": f"Decrease to {t}", "switch": f"Switch to {src} · {t}",
+    share = f" ({p['pct'] * 100:g}%)" if p.get("pct") is not None else ""
+    return {"keep": f"Keep {t}", "hold": f"Hold {t}", "increase": f"Increase to {t}{share}",
+            "decrease": f"Decrease to {t}{share}", "switch": f"Switch to {src} · {t}{share}",
             "hire": f"Hire {p.get('hire') or '?'}", "remove": "Remove standard"}[a]
 
 
@@ -9096,6 +9112,9 @@ def fclm_groups_save():
         return _deny("Only admins and trainers can group processes.")
     back = redirect(url_for("ld_settings", tab="data") + "#fclm-groups")
     jobs = db.sql_job_names()
+    streams = db.get_fclm_streams_raw()
+    path_names = {r["process_id"]: r.get("process_name") or r["process_id"] for r in streams}
+    members_ok = jobs | {f"path:{pid}" for pid in path_names}
     groups, renamed, problems, taken = {}, {}, [], {}
     for i in range(int(request.form.get("group_rows") or 0)):
         name = (request.form.get(f"gname_{i}") or "").strip()[:120]
@@ -9106,14 +9125,15 @@ def fclm_groups_save():
         if not name and not chosen:
             continue
         label = name or f"row {i + 1}"
-        unknown = [j for j in chosen if j not in jobs]
+        unknown = [j for j in chosen if j not in members_ok]
+        covered = {r["job"] for r in streams if r.get("job") in chosen or f"path:{r['process_id']}" in chosen}
         if not name:
             problems.append(f"{label} needs a name")
-        elif len(chosen) < 2:
-            problems.append(f"{label} needs at least two jobs (one job is a rename, above)")
+        elif len(chosen) < 2 and not any(m.startswith("path:") for m in chosen):
+            problems.append(f"{label} needs at least two jobs or a whole FCLM path (one job is a rename, above)")
         elif unknown:
-            problems.append(f"{label}: {', '.join(unknown)} is not a job in the SQL")
-        elif name in jobs and name not in chosen:
+            problems.append(f"{label}: {', '.join(unknown)} is not a job in the SQL or a path in the map")
+        elif name in jobs and name not in covered:
             problems.append(f"{label} is already the name of another job")
         elif name in groups:
             problems.append(f"{label} is named twice")
@@ -9125,6 +9145,12 @@ def fclm_groups_save():
             taken.update({j: name for j in chosen})
             if orig and orig != name:
                 renamed[orig] = name
+    if not problems:
+        _covered, clashes = db.group_streams(groups, streams)
+        if clashes:
+            pid, fid = sorted(clashes)[0]
+            fn = next((r.get("function_name") for r in streams if (r["process_id"], r["function_id"]) == (pid, fid)), fid)
+            problems.append(f"{fn} under {path_names.get(pid, pid)} would count in two groups")
     if problems:
         flash("Nothing saved: " + "; ".join(problems[:6]) + ".", "warning")
         return back
@@ -9135,7 +9161,8 @@ def fclm_groups_save():
     db.reapply_fclm_streams_async(login_id, on_done=_XT_PREP_CACHE.clear)
     _XT_PREP_CACHE.clear()
     if groups:
-        flash("Saved: " + "; ".join(f"{n} = {', '.join(j)}" for n, j in groups.items())
+        pretty = lambda m: f"{path_names.get(m[5:], m[5:])} (whole path)" if m.startswith("path:") else m
+        flash("Saved: " + "; ".join(f"{n} = {', '.join(pretty(j) for j in js)}" for n, js in groups.items())
               + (f". Renamed {', '.join(f'{o} → {n}' for o, n in list(renames.items())[:6])}" if renames else "")
               + ". The stored FCLM history is being attributed again in the background.", "success")
     else:

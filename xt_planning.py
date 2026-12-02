@@ -1221,6 +1221,11 @@ def evidence(cell):
     if cell["verdict"] == "hold":
         lines.append(f"The replay alone would cut this to {cell['held_from']}, but {cell['season']} is on or "
                      f"close: the pool is held, because rebuilding it costs {cell['train_hours']:g} hours a head.")
+    if cell.get("pct") is not None:
+        lines.append(f"The standard is {cell['pct'] * 100:g}% of the {cell['headcount']} people in its sources "
+                     f"on {cell['shift']}s, which is {cell['target']}."
+                     + (f" {cell['new_target']} is {cell['new_pct'] * 100:g}% of them; as a share, the target "
+                        f"moves with headcount." if cell.get("new_pct") is not None else ""))
     if cell.get("new_trainees"):
         lines.append(f"{cell['new_trainees']} people to train, {cell['training_hours']:g} training hours "
                      f"at {cell['train_hours']:g} a head.")
@@ -1272,6 +1277,30 @@ def evidence(cell):
     return lines
 
 
+def _pct_terms(cell):
+    """A recommended count, as the whole percentage of headcount that
+    reaches it. Rounded up: a share that rounds the target down would not
+    deliver the people the replay asked for."""
+    if cell.get("pct") is None or not cell.get("headcount"):
+        return
+    target = cell.get("new_target")
+    if target is None or cell["verdict"] in ("keep", "no_data"):
+        return
+    cell["new_pct"] = pct_for(target, cell["headcount"])
+    cell["new_pct_target"] = round(cell["headcount"] * cell["new_pct"])
+
+
+def pct_for(target, headcount):
+    """The smallest whole percentage of headcount whose rounded target is
+    at least `target`."""
+    if not headcount or target is None:
+        return None
+    pct = math.ceil(target * 100 / headcount - 1e-9) / 100
+    while round(headcount * pct) < target and pct < 1:
+        pct = round(pct + 0.01, 2)
+    return pct
+
+
 def evaluate(prep, standards, settings, department=None, shift=None, scenario=None):
     """Every cell. `standards` is the tool's defined paths: dicts with
     process, shift, target, source_departments."""
@@ -1288,8 +1317,11 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
             continue
         prep.process_names.setdefault(p, path["process"])
         cell = cells.setdefault((p, path["shift"]), {"target": 0, "sources": defaultdict(float),
-                                                     "labels": []})
+                                                     "labels": [], "pct_paths": []})
         cell["target"] += path.get("target") or 0
+        if path.get("pct") is not None:
+            cell["pct_paths"].append({"label": path.get("label"), "pct": path["pct"],
+                                      "headcount": path.get("headcount") or 0, "target": path.get("target") or 0})
         cell["labels"].append(path.get("label"))
         srcs = [s for s in (path.get("source_departments") or []) if s]
         for s in srcs:
@@ -1303,6 +1335,14 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
             continue
         result = evaluate_cell(prep, p, s, int(round(info["target"])), dict(info["sources"]), settings, scenario)
         result["labels"] = info["labels"]
+        # A standard set as a share of its sources' headcount: the share is
+        # what a manager edits, so the recommendation is stated as one too.
+        # With one such path the cell's target is that share; several are
+        # listed, and left as counts.
+        result["pct_paths"] = info["pct_paths"]
+        if len(info["pct_paths"]) == 1 and len(info["labels"]) == 1 and info["pct_paths"][0]["headcount"]:
+            result["pct"] = info["pct_paths"][0]["pct"]
+            result["headcount"] = info["pct_paths"][0]["headcount"]
         result["id"] = f"{p}|{s}"
         result["min_shifts"] = settings["min_shifts"]
         results.append(result)
@@ -1325,6 +1365,7 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
                 result["diagnosis"] = shift_diagnosis(prep, past)
                 result["diagnosis"]["past"] = True
         _rate_check(result)
+        _pct_terms(result)
         result["evidence"] = evidence(result) + diagnosis_lines(result.get("diagnosis"))
     processes = sorted({r["process"] for r in results}, key=lambda x: (prep.departments.get(prep.owner.get(_key(x)), "") or "", x))
     changes = [r for r in results if r["verdict"] in ("increase", "decrease", "switch", "hire", "home_only", "hold",

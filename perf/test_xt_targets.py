@@ -192,8 +192,9 @@ def standards_parity():
                    ("two", "SP - SM2", "Receive", SH, "Trained"), ("three", "SM MIX", "Receive", SH, "Trained"),
                    ("four", "SM1", "Pack Singles", SH, "Trained"), ("five", "SM2", "RSP", SH, "Untrained"),
                    ("two", "SM2", "Receive", "late", "Trained"), ("six", "Pax", "Receive", SH, "Trained")]
-        conn.executemany("INSERT INTO xt_hours (employee_login, merged_function, fclm_mapped, shift, trained_status) "
-                         "VALUES (?, ?, ?, ?, ?)", entries)
+        for entry in entries:
+            conn.execute("INSERT INTO xt_hours (employee_login, merged_function, fclm_mapped, shift, trained_status) "
+                         "VALUES (?, ?, ?, ?, ?)", entry)
         conn.commit()
         conn.close()
         check("SM associates trained on multiple jobs appear once in the Standards drilldown",
@@ -230,5 +231,11 @@ if __name__ == "__main__":
     engine()
     routes()
     sm_history()
-    standards_parity()
+    # Built on a throwaway SQLite database (DB_PATH patched to a temporary
+    # file). On Postgres that patch redirects nothing, and the section would
+    # write its rows into the real default site's schema.
+    if db.USE_POSTGRES:
+        print("  SKIP  Standards parity runs on a temporary SQLite database only")
+    else:
+        standards_parity()
     print("ALL STANDARD TARGET CHECKS PASSED")

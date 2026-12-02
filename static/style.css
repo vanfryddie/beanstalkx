@@ -5339,7 +5339,10 @@ a.xs-rec:not(.is-changed) { font-weight: 600; }
 .fsync-rename-table select { max-width: 100%; }
 /* Processes made of several jobs: a name and a short multi-pick of jobs. */
 .fsync-jobs { max-height: 9.5rem; overflow-y: auto; max-width: 24rem; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; }
-.fsync-jobs label { display: flex; gap: 6px; align-items: flex-start; font-size: 12.5px; padding: 2px 0; white-space: normal; }
+.fsync-jobs-head { display: block; margin: 8px 0 2px; font-size: 11px; font-weight: 600; color: var(--text-lo); }
+.fsync-jobs label { display: flex; flex-wrap: wrap; gap: 0 6px; align-items: flex-start; font-size: 12.5px; padding: 2px 0;
+  white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+.fsync-jobs label .xi-dim { white-space: normal; min-width: 0; }
 .fsync-group-table input[type="text"] { width: 100%; min-width: 7.5rem; }
 .fsync-group-table th[scope="row"] { min-width: 8rem; }
 .fsync-group-table td, .fsync-group-table th { white-space: normal; }

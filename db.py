@@ -3601,7 +3601,7 @@ def _xt_shift_counts(conn, sources, process, shift, threshold_days, *, pct=None,
             expiring_records.append({"login": profile["employee_login"], "name": profile["full_name"] or profile["employee_login"],
                                      "days_until": days_until, "manager_login": profile["supervisor_login"],
                                      "hours_180": profile["hours_180"]})
-    return {"headcount": headcount, "target": target, "actual": len(profiles),
+    return {"headcount": headcount, "target": target, "actual": len(profiles), "pct": pct,
             "gap": len(profiles) - target, "expiring_records": expiring_records}
 
 
@@ -11193,9 +11193,10 @@ def label_fclm_jobs(rows, vocabulary=None):
     name; the older names are renamed to the SQL's instead (see
     adopt_sql_process_names). A row that names its process explicitly — a
     CSV with a process column, or an edit in the table — keeps it."""
-    groups = job_groups()
+    all_groups = get_process_groups()
+    groups, paths = job_groups_of(all_groups), path_groups_of(all_groups)
     for r in rows:
-        r["process"] = r.get("process") or groups.get(r["job"]) or r["job"]
+        r["process"] = r.get("process") or groups.get(r["job"]) or paths.get(str(r.get("process_id") or "")) or r["job"]
     return rows
 
 
@@ -11506,7 +11507,11 @@ def sql_rename_status():
         log = json.loads(get_app_setting("fclm_rename_log") or "[]")
     except ValueError:
         log = []
+    paths = {}
+    for r in streams:
+        paths.setdefault(r["process_id"], r.get("process_name") or r["process_id"])
     return {"pending": pending, "jobs": sorted(jobs), "log": log[-60:], "groups": groups,
+            "paths": sorted(paths.items(), key=lambda x: (x[1].lower(), x[0])),
             "group_suggestions": group_suggestions(), "names": sorted(set(jobs) | set(groups), key=str.lower),
             "reapply": reapply_state()}
 
@@ -11514,6 +11519,21 @@ def sql_rename_status():
 def fclm_stream_map():
     """(process path id, function id) -> LDIS process."""
     return {(r["process_id"], r["function_id"]): r["process"] for r in get_fclm_streams()}
+
+
+def fclm_stream_names():
+    """(process path id, function name, lower-cased) -> LDIS process, for
+    rows stored without a function id. A name the map gives to two
+    processes under one path matches neither: a guess there would put
+    hours under the wrong process everywhere they are read."""
+    seen = {}
+    for r in get_fclm_streams():
+        name = (r.get("function_name") or "").strip().lower()
+        if not name:
+            continue
+        key = (r["process_id"], name)
+        seen[key] = r["process"] if seen.get(key, r["process"]) == r["process"] else None
+    return {k: v for k, v in seen.items() if v}
 
 
 def fclm_read_processes():
@@ -11540,7 +11560,9 @@ def fclm_unmapped_streams(days=35):
                         "WHERE span = 'day' AND period >= ? GROUP BY process_id, function_id, function_name",
                         (since,)).fetchall()
     conn.close()
-    out = [dict(r) for r in rows if (r["process_id"], r["function_id"]) not in mapped and r["process_id"]]
+    by_name = fclm_stream_names()
+    out = [dict(r) for r in rows if r["process_id"] and (r["process_id"], r["function_id"]) not in mapped
+           and (r["process_id"], (r["function_name"] or "").strip().lower()) not in by_name]
     return sorted(out, key=lambda r: -(r["hours"] or 0))[:40]
 
 
@@ -11584,7 +11606,29 @@ def get_process_groups():
 
 
 def job_groups_of(groups):
-    return {job: name for name, jobs in groups.items() for job in jobs}
+    return {job: name for name, jobs in groups.items() for job in jobs if not job.startswith("path:")}
+
+
+def path_groups_of(groups):
+    """{process path id: group} for the whole FCLM paths a group takes in.
+    A group's members are SQL jobs, or whole paths written "path:<id>":
+    "count Pick and Pick Support as one", without ticking every job."""
+    return {m[5:]: name for name, members in groups.items() for m in members if m.startswith("path:")}
+
+
+def group_streams(groups, streams=None):
+    """{(path id, function id): group} — every stream a group covers, by
+    path or by job; and the streams more than one group claims."""
+    streams = streams if streams is not None else get_fclm_streams_raw()
+    by_job, by_path = job_groups_of(groups), path_groups_of(groups)
+    out, clashes = {}, set()
+    for r in streams:
+        names = {by_job.get(r.get("job")), by_path.get(r["process_id"])} - {None}
+        if len(names) > 1:
+            clashes.add((r["process_id"], r["function_id"]))
+        if names:
+            out[(r["process_id"], r["function_id"])] = sorted(names)[0]
+    return out, clashes
 
 
 def job_groups():
@@ -11601,7 +11645,9 @@ def group_suggestions():
     """FCLM paths that carry several jobs and are no group yet, named as
     the path is: the likeliest groups (Pack Singles: SM MIX, SP - SM1,
     SP - SM2). Offered, never applied unasked."""
-    grouped = set(job_groups())
+    all_groups = get_process_groups()
+    grouped = set(job_groups_of(all_groups))
+    grouped_paths = set(path_groups_of(all_groups))
     by_path = defaultdict(set)
     names = {}
     for r in get_fclm_streams_raw():
@@ -11619,6 +11665,8 @@ def group_suggestions():
     used = renamed | {n.lower() for n in process_names_in_use()}
     out = []
     for pid, jobs in by_path.items():
+        if pid in grouped_paths:
+            continue
         free = sorted(j for j in jobs if j not in grouped)
         if len(free) >= 2 and names[pid] not in get_process_groups():
             out.append({"name": names[pid], "jobs": free, "used": names[pid].lower() in used})
@@ -11631,24 +11679,27 @@ def save_process_groups(groups, renamed_from=None, updated_by=None):
     becomes the group's name everywhere LDIS stores one); the history is
     attributed again afterwards, in the background. Returns the renames."""
     before = get_process_groups()
+    streams = get_fclm_streams_raw()
     set_app_setting("fclm_process_groups", json.dumps(groups), updated_by)
+    was, _ = group_streams(before, streams)
+    now, _ = group_streams(groups, streams)
     conn = get_db()
-    now_grouped = job_groups_of(groups)
-    for jobs in before.values():
-        for job in jobs:
-            if job not in now_grouped:
-                # Out of its group: the job counts as itself again.
-                conn.execute("UPDATE fclm_streams SET process = ? WHERE job = ?", (job, job))
-    for name, jobs in groups.items():
-        marks = ",".join("?" * len(jobs))
-        conn.execute(f"UPDATE fclm_streams SET process = ? WHERE job IN ({marks})", [name] + list(jobs))
+    for r in streams:
+        key = (r["process_id"], r["function_id"])
+        if key in now:
+            conn.execute("UPDATE fclm_streams SET process = ? WHERE process_id = ? AND function_id = ?",
+                         (now[key], r["process_id"], r["function_id"]))
+        elif key in was:
+            # Out of its group: the stream counts as its job again.
+            conn.execute("UPDATE fclm_streams SET process = ? WHERE process_id = ? AND function_id = ?",
+                         (r["job"] or r["process"], r["process_id"], r["function_id"]))
     conn.commit()
     conn.close()
     renames = {}
-    for name, jobs in groups.items():
-        for job in jobs:
-            if job != name:
-                renames[job] = name
+    for r in streams:
+        group = now.get((r["process_id"], r["function_id"]))
+        if group and r.get("job") and r["job"] != group:
+            renames.setdefault(r["job"], group)
     for old, new in (renamed_from or {}).items():
         if old != new and old not in renames:
             renames[old] = new
@@ -12180,18 +12231,27 @@ def record_fclm_day(day, rows, ppr, failed, taken_by=None, timing=None, skipped=
     return {"date": day, "status": status, "rows": derived["stored"], **detail}
 
 
-def _fclm_process_for(pid, fid, function, streams, canonical, mapping):
-    """The LDIS process one FCLM stream's hours belong to: the stream map
-    (process path + function, as the site configured it) first, then the
-    older name-only mappings, then the function's own name. Returns
-    (process, mapped_by)."""
+def _fclm_process_for(pid, fid, function, streams, by_name):
+    """The LDIS process one FCLM stream's hours belong to, from the stream
+    map alone: the process path and function as FCLM gives them. Matched
+    by function id; a row without one (read before the reader sent ids,
+    stored with the function's name in its place) or with one the map
+    lacks is matched by path and function name. Nothing else decides.
+
+    Two older name-only mappings used to stand behind the map — the
+    process names LDIS had used, and a function-name map from before the
+    streams. They still carried names like "Stow Each Nike", so every row
+    the map missed by id went to a process no standard named, and the
+    people on it looked untrained (2 Dec: 1,670 hours of Stow Each Nike
+    in five weeks). A row the map does not cover keeps FCLM's own function
+    name and is listed on Data Upload to be mapped. Returns (process,
+    matched_by)."""
     hit = streams.get((pid, fid))
     if hit:
         return hit, "stream"
-    key = (function or "").strip().lower()
-    by_name = canonical.get(key) or mapping.get(key)
-    if by_name:
-        return by_name, "name"
+    hit = by_name.get((pid, (function or "").strip().lower()))
+    if hit:
+        return hit, "stream name"
     return function or "unknown", None
 
 
@@ -12220,7 +12280,7 @@ def _fclm_attribution_context():
     """What attributing a day needs, read once: the stream map, the older
     name mappings, the PPR overrides and the processes' home departments.
     Re-applying the map to six months of days read these per day."""
-    return {"streams": fclm_stream_map(), "canonical": _fclm_process_names(),
+    return {"streams": fclm_stream_map(), "by_name": fclm_stream_names(), "canonical": _fclm_process_names(),
             "mapping": get_function_process_map(), "manual": get_fclm_ppr_map(),
             "homes": {k.lower(): v for k, v in xt_process_home_departments().items() if k}}
 
@@ -12251,7 +12311,7 @@ def _derive_fclm_day(day, taken_by=None, ctx=None):
     stream rows and the current stream map. Run when the day is read, and
     again for every stored day when the map changes."""
     ctx = ctx or _fclm_attribution_context()
-    streams, canonical, mapping, homes = ctx["streams"], ctx["canonical"], ctx["mapping"], ctx["homes"]
+    streams, by_name, homes = ctx["streams"], ctx["by_name"], ctx["homes"]
     conn = get_db()
     raw = conn.execute("SELECT * FROM fclm_stream_rows WHERE span = 'day' AND period = ?", (day,)).fetchall()
     ppr_row = conn.execute("SELECT items FROM fclm_ppr_raw WHERE work_date = ?", (day,)).fetchone()
@@ -12264,7 +12324,7 @@ def _derive_fclm_day(day, taken_by=None, ctx=None):
     by_stream = 0
     for r in raw:
         process, how = _fclm_process_for(r["process_id"], r["function_id"], r["function_name"],
-                                         streams, canonical, mapping)
+                                         streams, by_name)
         if how is None:
             label = f"{r['function_name']} [{r['process_id']}/{r['function_id']}]"
             unmapped[label] = unmapped.get(label, 0) + 1
@@ -12866,13 +12926,13 @@ def _derive_fclm_week(week_start, ctx=None):
     current stream map — like _derive_fclm_day, without process volume
     (a week only feeds the 180-day trained status)."""
     ctx = ctx or _fclm_attribution_context()
-    streams, canonical, mapping = ctx["streams"], ctx["canonical"], ctx["mapping"]
+    streams, by_name = ctx["streams"], ctx["by_name"]
     conn = get_db()
     raw = conn.execute("SELECT * FROM fclm_stream_rows WHERE span = 'week' AND period = ?", (week_start,)).fetchall()
     totals = defaultdict(lambda: [0.0, 0.0])
     for r in raw:
         process, _how = _fclm_process_for(r["process_id"], r["function_id"], r["function_name"],
-                                          streams, canonical, mapping)
+                                          streams, by_name)
         totals[(r["employee_login"], process)][0] += r["units"] or 0.0
         totals[(r["employee_login"], process)][1] += r["hours"] or 0.0
     now = _now()

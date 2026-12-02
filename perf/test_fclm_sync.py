@@ -778,6 +778,23 @@ check("a day is attributed stream by stream: the two Pick streams add up, the tw
 check("a stream the map does not have counts under its own name, and is listed to be mapped",
       "Brand New Thing" in got and any(u["function_id"] == "4399999999" for u in db.fclm_unmapped_streams())
       and res["by_stream"] == 4, res)
+# Rows read before the reader sent function ids are stored with the
+# function's name in the id's place. Matched by id alone they missed the
+# map, and an older name-only map sent them to names like "Stow Each
+# Nike" that no standard uses (2 Dec: 1,670 hours in five weeks).
+DAY5 = (date.today() - timedelta(days=6)).isoformat()
+db.set_app_setting("xt_function_process_map", json.dumps({"stow each nike": "Stow Each Nike Old"}), "test")
+db.record_fclm_day(DAY5, [{"employee_id": emp, "process_id": "1002976", "function_name": "Stow Each Nike",
+                           "paid_hours": 4.0, "units": 400}], ppr_items, [], taken_by="test")
+got5 = day_processes(DAY5)
+check("a row stored without a function id is matched by its path and function name, as FCLM gives them",
+      got5.get("RSP - Stow") == (4.0, 400.0) and "Stow Each Nike Old" not in got5 and "Stow Each Nike" not in got5, got5)
+check("and is not listed as unmapped", not any(u["process_id"] == "1002976" and u["function_name"] == "Stow Each Nike"
+                                               for u in db.fclm_unmapped_streams()))
+conn = db.get_db()
+conn.execute("DELETE FROM app_settings WHERE key = ?", ("xt_function_process_map",))
+conn.commit()
+conn.close()
 c = client()
 r = c.post("/fclm/streams", data={"mode": "add", "paste": f"process_id,function_id,job,process\n1999999,4399999999,New - Thing,{pick}"},
            follow_redirects=True)
@@ -1080,7 +1097,29 @@ check("so is a group of one job", "needs at least two jobs" in bad)
 bad = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "RSP - AR Pick"), ("gjobs_0", "SM MIX"),
                                     ("gjobs_0", "SP - SM1")]), follow_redirects=True).get_data(as_text=True)
 check("and a group named as another job", "already the name of another job" in bad)
-r = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Pack Singles"), ("gorig_0", "Pack Singles"),
+# A whole FCLM path as a member: "count these FCLM processes as one",
+# without ticking each of its jobs.
+pid_sm = next(iter(SM.values()))["process_id"]
+bad = gc.post("/fclm/groups", data=MultiDict([("group_rows", "2"), ("gname_0", "Pack Singles"), ("gorig_0", "Pack Singles")]
+              + [("gjobs_0", j) for j in SM] + [("gname_1", "Singles Path"), ("gjobs_1", f"path:{pid_sm}")]),
+              follow_redirects=True).get_data(as_text=True)
+check("a path whose streams another group already counts is refused",
+      "would count in two groups" in bad and db.get_process_groups() == {"Pack Singles": sorted(SM)})
+r = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Singles Path"), ("gorig_0", "Pack Singles"),
+                                            ("gjobs_0", f"path:{pid_sm}")]), follow_redirects=True)
+wait_reapply()
+got = day_processes(DAY4)
+check("a group of a whole FCLM path counts every stream on it, hours and units summed",
+      db.get_process_groups() == {"Singles Path": [f"path:{pid_sm}"]}
+      and all(db.fclm_stream_map()[(x["process_id"], x["function_id"])] == "Singles Path"
+              for x in db.get_fclm_streams_raw() if x["process_id"] == pid_sm)
+      and got.get("Singles Path") == (6.0, 600.0), (db.get_process_groups(), got))
+html = gc.get("/ld-management/settings?tab=data").get_data(as_text=True)
+check("and the card names the path, not its id alone", "(whole FCLM path " + pid_sm + ")" in html)
+r = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Singles Path"), ("gorig_0", "Singles Path"),
+                                            ("gremove_0", "1"), ("gjobs_0", f"path:{pid_sm}")]), follow_redirects=True)
+wait_reapply()
+r = gc.post("/fclm/groups", data=MultiDict([("group_rows", "1"), ("gname_0", "Pack Singles"),
                                   ("gremove_0", "1")] + [("gjobs_0", j) for j in SM]), follow_redirects=True)
 wait_reapply()
 got = day_processes(DAY4)

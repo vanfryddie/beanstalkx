@@ -50,8 +50,9 @@
 <section class="fsync fsync-groups" id="fclm-groups">
   <strong>Processes made of several jobs</strong>
   <p class="xi-note">Some LDIS processes are several jobs in the SQL — Pack Singles is SM MIX, SP - SM1 and SP - SM2.
-    A group counts every stream of its jobs as one process under the name you give it, and that name is used everywhere
-    LDIS stores one. Tick two or more jobs and save once.</p>
+    A group counts every stream of its jobs — or of whole FCLM process paths — as one process under the name you give
+    it, hours and units summed, and that name is used everywhere LDIS stores one. Tick two or more jobs, or a path,
+    and save once.</p>
   {% set rs = rn.reapply or {} %}
   {% if rs.state == 'running' %}<p class="fsync-note-live">Attributing the stored FCLM history again with the new map,
     in the background (started {{ (rs.started or '')[11:16] }} UTC). Pages show the old attribution until it finishes.</p>
@@ -64,9 +65,14 @@
       wrap instead of being cut off on a phone, and nobody has to know to
       hold Ctrl. The chosen ones come first. -#}
   {% macro job_picks(i, chosen, label) -%}
-  <div class="fsync-jobs" role="group" aria-label="Jobs in {{ label }}">
-    {% for j in chosen %}<label><input type="checkbox" name="gjobs_{{ i }}" value="{{ j }}" checked> {{ j }}</label>{% endfor %}
+  {% set path_label = dict(rn.paths or []) %}
+  <div class="fsync-jobs" role="group" aria-label="Jobs and FCLM paths in {{ label }}">
+    {% for j in chosen %}<label><input type="checkbox" name="gjobs_{{ i }}" value="{{ j }}" checked>
+      {% if j.startswith('path:') %}{{ path_label.get(j[5:], j[5:]) }} <span class="xi-dim">(whole FCLM path {{ j[5:] }})</span>{% else %}{{ j }}{% endif %}</label>{% endfor %}
     {% for j in rn.jobs if j not in chosen %}<label><input type="checkbox" name="gjobs_{{ i }}" value="{{ j }}"> {{ j }}</label>{% endfor %}
+    <span class="fsync-jobs-head">Whole FCLM process paths</span>
+    {% for pid, pname in rn.paths or [] if ('path:' ~ pid) not in chosen %}<label><input type="checkbox" name="gjobs_{{ i }}" value="path:{{ pid }}">
+      {{ pname }} <span class="xi-dim">({{ pid }})</span></label>{% endfor %}
   </div>
   {%- endmacro %}
   {% set existing = rn.groups.items() | list %}
