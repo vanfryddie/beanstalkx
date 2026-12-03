@@ -483,6 +483,11 @@ html = r.get_data(as_text=True)
 check("sample data renders the standards matrix", r.status_code == 200 and "Sample standards by shift" in html
       and "xtw-table" in html and "Sample data uses invented qualifications" in html)
 check("with a recommendation and its assumptions", "xtw-verdict" in html and "Assumptions and limits" in html)
+# The department table the site's staffing strategy is argued from sits under
+# the workspace, the page the model tab actually opens on. It was first put
+# only in the older standards view, which the tab no longer renders.
+check("the workspace shows the labour balance by department",
+      'id="xs-balance"' in html and "xs-balance-table" in html and html.count("<tr", html.find("xs-balance-table")) > 3)
 for sc in db.list_scenarios():
     db.delete_scenario(sc["id"])
 start = (date.today() + timedelta(days=1)).isoformat()
@@ -832,6 +837,11 @@ data = pc.get("/ld-management/cross-training/model/standards-predict?sample=1&ba
 sent = predict_payloads[-1] if predict_payloads else {"context": {}, "standards": []}
 check("the endpoint asks the model about every standard, in batches, and stores the answers",
       data.get("status") == "ok" and data["stored"] > 16 and data["pending"] == 0 and len(predict_payloads) >= 2, data)
+check("the model is told the site's staffing strategy, and each standard's labour balance",
+      sent["context"].get("labour_strategy") == application.LABOUR_STRATEGY
+      and all("labour_balance" in st for st in sent["standards"])
+      and application.CLM_LLM_SYSTEM_PREDICT.endswith(application.LABOUR_STRATEGY)
+      and application.XT_TARGET_CONSULT_PROMPT.endswith(application.LABOUR_STRATEGY))
 check("the model is told the season, the training hours, the policies and why shifts missed",
       sent["context"].get("seasons")
       and sent["context"].get("train_hours_default") == db.get_xt_cost_model()["default_train_hours"]
@@ -1174,6 +1184,75 @@ check("a share is rounded up, so it never delivers fewer than asked",
 fixed = X.evaluate(world(vets=4), [{"process": "Pack", "shift": "early", "target": 1, "source_departments": ["Pick"],
                                     "label": "Pick to Pack"}], {})["cells"][("Pack", "early")]
 check("a fixed-count target stays a count", fixed.get("new_pct") is None and "%" not in application._xt_cell_text(fixed, .95)[0])
+
+print("\n9c. Labour balance: the swing in each team's own volume (3 Dec)")
+# The site's strategy, from its senior: keep each team's veteran share high
+# (the rate follows), lend from a team's quiet shifts to another's busy
+# ones against who SSPOT has rostered, and train no more cross-trainees
+# than the busy shifts call for.
+def swing_world(off_mondays=0, days=14):
+    """Receive owns Stow: 20,000 units on Mondays (the whole team's work)
+    down to 10,000 on Fridays (half of it).
+    Pack owns Pack: the other way round. 20 people each at 100 an hour, 10-hour
+    shifts. `off_mondays` of Receive's people are rostered off on Mondays."""
+    start = date(2026, 11, 2)                       # a Monday
+    hours, roster, cal, pday, aday = [], [], [], [], []
+    for dept, proc in (("Receive", "Stow"), ("Pack", "Pack")):
+        for i in range(20):
+            login = f"zqs_{dept.lower()}{i}"
+            code = f"C{dept[0]}{'OFFMON' if dept == 'Receive' and i < off_mondays else 'ALL'}"
+            roster.append({"employee_login": login, "shift_pattern": code, "shift": "early"})
+            hours.append({"employee_login": login, "fclm_mapped": dept, "merged_function": proc,
+                          "trained_status": "Trained", "shift_pattern": code, "shift": "early"})
+    for n in range(days):
+        d = start + timedelta(days=n)
+        if d.weekday() > 4:
+            continue
+        ds = d.isoformat()
+        for code in ("CRALL", "CROFFMON", "CPALL"):
+            if code == "CROFFMON" and d.weekday() == 0:
+                continue
+            cal.append({"shift_code": code, "side": "IB", "shift": "early", "work_date": ds, "hours": 10.0, "pattern": "Day"})
+        stow = 20000 - 2500 * d.weekday()           # Mon 20,000 .. Fri 10,000
+        pack = 10000 + 2500 * d.weekday()           # Mon 10,000 .. Fri 20,000
+        for dept, proc, vol in (("Receive", "Stow", stow), ("Pack", "Pack", pack)):
+            pday.append({"work_date": ds, "shift": "early", "process": proc, "department": dept, "units": vol,
+                         "hours": vol / 100, "plan_units": vol, "plan_rate": 100})
+            here = [i for i in range(20) if not (dept == "Receive" and i < off_mondays and d.weekday() == 0)]
+            for k, i in enumerate(here):            # as many on the process as the volume needs
+                busy = k < vol / 1000
+                aday.append({"work_date": ds, "shift": "early", "employee_login": f"zqs_{dept.lower()}{i}",
+                             "process": proc if busy else "Indirect", "units": 1000 if busy else 0, "hours": 10})
+    return X.Prepared({"roster": roster, "hours": hours, "calendar": cal, "process_day": pday, "associate_day": aday},
+                      today=start + timedelta(days=days + 1), window_weeks=max(2, days // 7))
+
+
+bal = X.labour_balance(swing_world(), {"absence_pct": 0})
+rcv = bal[("receive", "early")]
+check("1M on a Monday and 500k on a Friday, in miniature: a 50% swing, Mondays busiest, Fridays quietest",
+      rcv["swing"] == 0.5 and rcv["busiest_weekday"] == "Mondays" and rcv["quietest_weekday"] == "Fridays",
+      {k: rcv[k] for k in ("swing", "busiest_weekday", "quietest_weekday")})
+check("so on its quiet shifts half its rostered people are spare",
+      rcv["spare_quiet"] == 10 and rcv["available_median"] == 20 and rcv["veteran_share"] == 1.0, rcv)
+off = swing_world(off_mondays=8, days=28)
+bal_off = X.labour_balance(off, {"absence_pct": 0})
+check("the SSPOT roster counts: eight rostered off on Mondays leave Receive eight short there",
+      bal_off[("receive", "early")]["short_days"] >= 3 and bal_off[("receive", "early")]["spare_busy"] == -8,
+      {k: bal_off[("receive", "early")][k] for k in ("short_days", "spare_busy")})
+cell_b = X.balance_for_cell(off, bal_off, "stow", "early", ["pack"], 20, 2)
+check("and the pool that covers it is eight, from a source with people spare on those Mondays",
+      cell_b["pool_for_busy_days"] == 8 and cell_b["sources_spare_on_short_days"] >= 8 and cell_b["overcapacity"],
+      cell_b)
+check("a target of 8 there is not overcapacity",
+      not X.balance_for_cell(off, bal_off, "stow", "early", ["pack"], 8, 1)["overcapacity"])
+ev = X.evaluate(swing_world(), [{"process": "Stow", "shift": "early", "target": 6, "source_departments": ["Pack"],
+                                 "label": "Pack to Stow"}], {"absence_pct": 0})["cells"][("Stow", "early")]
+check("a standard into a team that is never short is overcapacity, and the evidence says why",
+      ev["balance"]["overcapacity"] and any("cover for absence, not for volume" in x for x in ev["evidence"])
+      and any("more cross-trainees than the volume calls for" in x for x in ev["evidence"]), ev["evidence"][-3:])
+pick = X.check_prediction(off, dict(ev, balance=cell_b, target=8), {"action": "increase", "target": 15}, {"absence_pct": 0})
+check("and a model's pick above the busy-day pool is flagged as overcapacity",
+      pick and any("overcapacity" in f for f in pick["flags"]), pick and pick["flags"])
 
 print("\n10. Questions that build the context")
 slow = world(vets=4, xt_units=500)

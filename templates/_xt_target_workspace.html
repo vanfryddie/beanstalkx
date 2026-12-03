@@ -164,6 +164,10 @@
           <div><dt>Coverage with proposed option{% if o.volume_factor > 1 %} · +10% volume test{% endif %}</dt><dd>{{ percent(o.coverage) }}</dd></div>
           {% endif %}
         </dl>
+        {% if e.get('balance_lines') %}
+        <h4 class="xtw-alt-title">Labour balance</h4>
+        <ul class="xtw-summary">{% for line in e.get('balance_lines') %}<li>{{ line }}</li>{% endfor %}</ul>
+        {% endif %}
         {% if e.get('alternatives') %}
         <h4 class="xtw-alt-title">Other sources on the same side</h4>
         <div class="xtw-table-scroll" tabindex="0" aria-label="Other sources compared">
@@ -202,4 +206,5 @@
     {% endif %}
   </div>
 </section>
+{% with v = {'balance': w.balance} %}{% include "_xt_balance.html" %}{% endwith %}
 <script defer src="{{ asset('xt_targets.js') }}"></script>

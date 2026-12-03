@@ -5345,3 +5345,9 @@ a.xs-rec:not(.is-changed) { font-weight: 600; }
 .fsync-search-count { flex: 1 0 100%; font-size: 11.5px; }
 .fsync-stream-table tr.is-unmapped td { background: color-mix(in srgb, var(--viz-series-2) 6%, transparent); }
 .fsync-stream-table tr.is-unmapped input[readonly] { opacity: .75; }
+
+/* Labour balance by department (model tab). */
+.xs-balance > summary { cursor: pointer; list-style: none; }
+.xs-balance > summary h3 { display: inline; margin: 0; }
+.xs-balance > summary .xs-sub { display: block; margin-top: 2px; }
+.xs-balance-table td, .xs-balance-table th { white-space: nowrap; }

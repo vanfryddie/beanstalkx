@@ -1,0 +1,38 @@
+{#- Labour balance by department: the site's staffing strategy (a senior,
+    3 Dec) laid out. Each department's own daily volume, the people it
+    needed at its veterans' pace, the people SSPOT had rostered and there,
+    and so its people spare or short on quiet, usual and busy shifts — with
+    its veteran share. Cross-training covers busy days from other teams'
+    quiet ones, and no more. All from xt_planning.labour_balance. -#}
+{% if v.balance %}
+<details class="xs-card xs-balance" id="xs-balance">
+  <summary><h3>Labour balance by department</h3>
+    <span class="xs-sub">Where each team's own volume leaves people spare, or short, and its veteran share.</span></summary>
+  <p class="xs-sub">Keep every team's veteran share high; the rate follows. A team can lend on the shifts its own volume
+    is low against who SSPOT has rostered, and needs cross-trainees only on the shifts it is high. People needed are
+    at the team's own veterans' pace; people there are those rostered, less absence, or those who worked where the
+    schedule cannot say. Spare is the quietest tenth of shifts, short the busiest tenth.</p>
+  <div class="dash-table-scroll">
+    <table class="xm-table xs-balance-table">
+      <thead><tr><th scope="col">Department</th><th scope="col">Shift</th>
+        <th scope="col" class="num">Units a shift · low–high</th><th scope="col" class="num">Swing</th>
+        <th scope="col">Busiest · quietest</th>
+        <th scope="col" class="num">Needed · usual</th><th scope="col" class="num">There · usual</th>
+        <th scope="col" class="num">Spare on quiet shifts</th><th scope="col" class="num">Short on busy shifts</th>
+        <th scope="col" class="num">Veteran share</th></tr></thead>
+      <tbody>
+        {% for b in v.balance %}
+        <tr><th scope="row">{{ b.department }}</th><td>{{ b.shift | capitalize }}</td>
+          <td class="num">{{ '{:,}'.format(b.units_min) }}–{{ '{:,}'.format(b.units_max) }}</td>
+          <td class="num">{{ ((b.swing or 0) * 100) | round | int }}%</td>
+          <td>{{ b.busiest_weekday or '—' }} · {{ b.quietest_weekday or '—' }}</td>
+          <td class="num">{{ b.needed_median }}</td><td class="num">{{ b.available_median }}</td>
+          <td class="num">{{ b.spare_quiet if b.spare_quiet > 0 else 0 }}</td>
+          <td class="num">{{ (-b.spare_busy) if b.spare_busy < 0 else 0 }}</td>
+          <td class="num">{{ ((b.veteran_share * 100) | round | int ~ '%') if b.veteran_share is not none else '—' }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% endif %}

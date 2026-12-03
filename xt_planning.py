@@ -1366,6 +1366,7 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
         result["min_shifts"] = settings["min_shifts"]
         results.append(result)
     _shared_contention(prep, results, settings)
+    balance = labour_balance(prep, settings) if scenario is None else {}
     for result in results:
         _donor_check(result)
     for result in results:
@@ -1385,7 +1386,11 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
                 result["diagnosis"]["past"] = True
         _rate_check(result)
         _pct_terms(result)
-        result["evidence"] = evidence(result) + diagnosis_lines(result.get("diagnosis"))
+        band = max(settings["band"], round(result["target"] * settings.get("band_pct", 10.0) / 100.0))
+        result["balance"] = balance_for_cell(prep, balance, result["id"].split("|")[0], result["shift"],
+                                             list((result.get("weights") or {}).keys()), result["target"], band)
+        result["evidence"] = (evidence(result) + diagnosis_lines(result.get("diagnosis"))
+                              + balance_lines(result.get("balance"), result))
     processes = sorted({r["process"] for r in results}, key=lambda x: (prep.departments.get(prep.owner.get(_key(x)), "") or "", x))
     changes = [r for r in results if r["verdict"] in ("increase", "decrease", "switch", "hire", "home_only", "hold",
                                                       "fix_rate", "conflict")]
@@ -1478,6 +1483,15 @@ def check_prediction(prep, cell, pred, settings, scenario=None):
         out["training_hours"] = out["new_trainees"] * (cell.get("train_hours") or 0)
         if out["coverage"] is not None and out["coverage"] < cell["bar"] - 1e-9 and not hire:
             flags.append(f"below the {round(cell['bar'] * 100)}% bar on the replay")
+        # Overcapacity, by the site's strategy: a pool bigger than the busy
+        # days call for lowers the veteran share for no cover. Flagged, not
+        # refused: the model may have a reason (absence, peak) to say so.
+        b = cell.get("balance") or {}
+        pool = b.get("pool_for_busy_days")
+        if pool is not None and target is not None and use == current \
+                and target > pool + max(1, round(pool * 0.1)) and target > cell["target"]:
+            flags.append(f"{target} is more than the {pool} its busy days call for: overcapacity lowers "
+                         f"{b.get('receiving_team')}'s veteran share")
     computed = cell.get("new_target") if cell.get("new_target") is not None else cell["target"]
     same = {"keep": ("keep", "hold", "fix_rate", "conflict"), "hold": ("hold", "keep"), "increase": ("increase",), "decrease": ("decrease",),
             "switch": ("switch",), "hire": ("hire",), "remove": ("home_only",)}[action]
@@ -1500,6 +1514,183 @@ def season_volume(prep, process, shift, seasons):
     mean = lambda xs: round(sum(xs) / len(xs)) if xs else None
     return {"in_season_units_a_day": mean(inside), "in_season_days": len(inside),
             "out_of_season_units_a_day": mean(outside), "out_of_season_days": len(outside)}
+
+
+# -- labour balance: what each department's own volume leaves spare ------------
+#
+# The site's strategy (a senior, 3 Dec): keep every department's veteran
+# share as high as it can be — the rate follows from that, it is not the
+# requirement — and move people only where the volume says so. A team
+# whose volume runs 1M units on Monday and 500k on Friday can lend up to
+# half its rostered people on Friday; one at its peak can lend nobody.
+# So the swing in each department's own volume, against who SSPOT has
+# rostered, is what sizes cross-training: enough to cover the receiving
+# team's busy days from the givers' quiet ones, and no more — a bigger
+# pool puts cross-trainees on work its own veterans could have done.
+
+def _quantile(values, q):
+    values = sorted(values)
+    if not values:
+        return None
+    return values[min(len(values) - 1, max(0, int(round(q * (len(values) - 1)))))]
+
+
+def labour_balance(prep, settings=None, keep_day=None):
+    """Per department and shift, over the window: the day-to-day volume of
+    its own processes (highest, lowest, the swing between, by weekday),
+    the people that volume needed at its veterans' own pace, the people
+    rostered and there, and so the people spare — or short — on its
+    quiet, usual and busy days. With its veteran share, and the
+    cross-trainee hours booked on days it had people to spare
+    (overcapacity: veterans could have done that work)."""
+    settings = dict(DEFAULTS, **(settings or {}))
+    cache = prep.__dict__.setdefault("_balance", {})
+    key = (settings["absence_pct"], keep_day is None)
+    if keep_day is None and key in cache:
+        return cache[key]
+    out = {}
+    for (dept, shift), people in prep.people.items():
+        processes = prep.owned.get(dept) or []
+        if not dept or not processes or not people:
+            continue
+        measured, _n = measured_absence(prep, dept, shift)
+        absence = (measured if measured is not None else settings["absence_pct"]) / 100.0
+        days = []
+        for d, s in prep.days:
+            if s != shift or (keep_day and not keep_day(d)):
+                continue
+            units = hours_needed = 0.0
+            for p in processes:
+                row = prep.pday.get((d, s, p))
+                volume = prep.demand(row)
+                if not volume:
+                    continue
+                pace = prep.rate(p, "vet")[0] or prep.plan_rate(p, row)
+                units += volume
+                hours_needed += volume / pace if pace else 0.0
+            if not units:
+                continue
+            # Rostered by SSPOT where it can say; where it cannot, the people
+            # who actually worked that day stand in (they were there).
+            rostered = unknown_present = 0
+            here = prep.present_by_dept.get((d, s), {}).get(dept, set())
+            for login in people:
+                on = prep.is_scheduled(login, d)
+                if on is None:
+                    unknown_present += login in here
+                else:
+                    rostered += on
+            available = rostered * (1 - absence) + unknown_present
+            length = prep.length(d, s)
+            needed = hours_needed / length if length else 0.0
+            days.append({"day": d, "units": units, "available": available, "needed": needed,
+                         "spare": available - needed})
+        if len(days) < 3:
+            continue
+        units = [x["units"] for x in days]
+        by_weekday = defaultdict(list)
+        for x in days:
+            by_weekday[date.fromisoformat(x["day"]).weekday()].append(x["units"])
+        weekday_means = {WEEKDAY_NAMES[w]: round(sum(v) / len(v)) for w, v in sorted(by_weekday.items())}
+        vet_hours = xt_hours = xt_on_spare = 0.0
+        spare_days = {x["day"] for x in days if x["spare"] >= 1}
+        for p in processes:
+            for d, s, rows in prep.work_by_process.get(p, ()):
+                if s != shift or not (prep.window_start <= d < prep.window_end):
+                    continue
+                for login, _u, h in rows:
+                    if prep.home_key.get(login, "") == dept:
+                        vet_hours += h
+                    else:
+                        xt_hours += h
+                        if d in spare_days:
+                            xt_on_spare += h
+        hi, lo = max(units), min(units)
+        out[(dept, shift)] = {
+            "department": prep.departments.get(dept, dept), "shift": shift, "days": len(days),
+            "people": len(people), "absence_pct": round(absence * 100, 1),
+            "units_max": round(hi), "units_min": round(lo), "units_median": round(_quantile(units, 0.5)),
+            "swing": round(1 - lo / hi, 3) if hi else None,
+            "weekday_units": weekday_means,
+            "busiest_weekday": max(weekday_means, key=weekday_means.get) if weekday_means else None,
+            "quietest_weekday": min(weekday_means, key=weekday_means.get) if weekday_means else None,
+            "available_median": round(_quantile([x["available"] for x in days], 0.5), 1),
+            "needed_low": round(_quantile([x["needed"] for x in days], 0.1), 1),
+            "needed_median": round(_quantile([x["needed"] for x in days], 0.5), 1),
+            "needed_high": round(_quantile([x["needed"] for x in days], 0.9), 1),
+            "spare_quiet": round(_quantile([x["spare"] for x in days], 0.9), 1),
+            "spare_median": round(_quantile([x["spare"] for x in days], 0.5), 1),
+            "spare_busy": round(_quantile([x["spare"] for x in days], 0.1), 1),
+            "short_days": sum(1 for x in days if x["spare"] < -0.5),
+            "veteran_share": round(vet_hours / (vet_hours + xt_hours), 3) if vet_hours + xt_hours else None,
+            "xt_hours_on_spare_days": round(xt_on_spare, 1),
+            "_days": {x["day"]: x for x in days},
+        }
+    if keep_day is None:
+        cache[key] = out
+    return out
+
+
+def balance_lines(b, cell):
+    """The labour balance in the evidence's words."""
+    if not b:
+        return []
+    lines = []
+    if b["receiving_short_days"]:
+        lines.append(f"{b['receiving_team']} was short of people on {b['receiving_short_days']} shifts at its veterans' "
+                     f"own pace, by up to {b['receiving_short_busy']:g} on its busy days; its volume swings "
+                     f"{round((b['receiving_swing'] or 0) * 100)}% between its busiest and quietest shifts.")
+    else:
+        lines.append(f"{b['receiving_team']} had the people for its own volume on every shift at its veterans' pace: "
+                     f"cross-trainees there are cover for absence, not for volume.")
+    if b["pool_for_busy_days"] is not None and b["receiving_short_days"]:
+        lines.append(f"Its sources had a median of {b['sources_spare_on_short_days'] or 0:g} people spare on those shifts; "
+                     f"a pool of {b['pool_for_busy_days']} covers its busy-day shortfall.")
+    if b["overcapacity"]:
+        lines.append(f"The target of {cell['target']} is above that: more cross-trainees than the volume calls for "
+                     f"put them on work {b['receiving_team']}'s veterans could do"
+                     + (f" (veteran share now {round(b['receiving_veteran_share'] * 100)}%)."
+                        if b["receiving_veteran_share"] is not None else "."))
+    if b["xt_hours_on_spare_days"] >= 8:
+        lines.append(f"Cross-trainees worked {b['xt_hours_on_spare_days']:g} hours on {b['receiving_team']}'s processes "
+                     f"on shifts when its own team had people spare.")
+    return lines
+
+
+def balance_for_cell(prep, balance, process, shift, sources, target, band):
+    """What the labour balance says about one standard: how short the
+    receiving team is on its busy days, what its sources have spare on
+    those same days, and the pool that covers the shortfall given how
+    often a source person is rostered and there. A target well above that
+    pool is overcapacity: it lowers the veteran share for no cover."""
+    owner = prep.owner.get(process)
+    dest = balance.get((owner, shift)) if owner else None
+    if not dest:
+        return None
+    srcs = [balance.get((S, shift)) for S in sources]
+    srcs = [b for b in srcs if b]
+    short = [max(0.0, -x["spare"]) for x in dest["_days"].values()]
+    short_high = _quantile(short, 0.9) or 0.0
+    need_days = [d for d, x in dest["_days"].items() if x["spare"] < -0.5]
+    give = []
+    for d in need_days:
+        give.append(sum(max(0.0, b["_days"][d]["spare"]) for b in srcs if d in b["_days"]))
+    availability = None
+    if srcs:
+        avail = sum(b["available_median"] for b in srcs)
+        people = sum(b["people"] for b in srcs)
+        availability = avail / people if people else None
+    pool = math.ceil(short_high / availability - 1e-9) if availability and short_high else 0
+    return {
+        "receiving_team": dest["department"], "receiving_veteran_share": dest["veteran_share"],
+        "receiving_swing": dest["swing"], "receiving_short_days": dest["short_days"],
+        "receiving_short_busy": round(short_high, 1), "receiving_spare_median": dest["spare_median"],
+        "sources_spare_on_short_days": round(_quantile(give, 0.5), 1) if give else None,
+        "source_availability": round(availability, 3) if availability else None,
+        "pool_for_busy_days": pool if srcs else None,
+        "overcapacity": bool(srcs) and target > pool + band and target > 0,
+        "xt_hours_on_spare_days": dest["xt_hours_on_spare_days"],
+    }
 
 
 # -- one day, planned ahead ---------------------------------------------------

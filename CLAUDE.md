@@ -306,6 +306,27 @@ feeds it an invented site for the **Sample data** toggle.
   only source is the home team is a `home_standard`, kept, with the
   people still to train costed. Dropped as a source, it once showed
   nobody trained and was told to remove itself.
+- **Labour balance** (3 Dec, a senior's strategy, `LABOUR_STRATEGY`):
+  keep every department's veteran share high and let the rate follow
+  from it; the rate is the result, not the requirement. A team whose
+  volume swings 50% between its busiest and quietest shift can lend
+  about half its people on the quiet ones, with SSPOT saying who was
+  rostered. Cross-training covers busy shifts from other teams' quiet
+  ones, and no more.
+  - `xt_planning.labour_balance` gives each (department, shift) owning a
+    process: units low/high, swing, weekdays, people needed at the
+    veterans' pace, people rostered less absence, spare on quiet shifts
+    (tenth), short on busy ones, veteran share.
+  - `balance_for_cell` / `balance_lines` put it on each verdict's
+    evidence and the workspace's. `pool_for_busy_days` is the busy-shift
+    shortfall over the sources' availability; a target above it plus the
+    band is `overcapacity`.
+  - `check_prediction` flags (does not refuse) an AI increase above that
+    pool.
+  - The strategy text goes into every LDOC prompt, and `labour_balance`
+    into the predict payload.
+  - The table (`_xt_balance.html`) sits under the target workspace, the
+    page the model tab opens on, as well as in the standards view.
 - **Questions can be asked back** ("Ask about this", no reload, outside
   the one Save). `rate_breakdown` shows the owner and how it was decided
   (`Prepared.owner_how`), cross-trainees by home department, and the
