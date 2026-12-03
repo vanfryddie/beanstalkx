@@ -102,6 +102,92 @@ def engine():
           b["options"][0]["key"] != "decrease" or b["options"][0]["volume_factor"] == 1.10)
 
 
+# The site's rules (3 Dec): cross-trainees are judged against the home
+# team's rate (90% good, 80% the minimum), the plan is context, a change
+# inside 10% of the target is noise, and a switch of source is offered only
+# between departments on the same side.
+def world(shares=None, sizes=None, qualified=None, demand=6000, plan_rate=100, days=24, xt_hours=6):
+    """Pack Work, owned by Pack (rate 100). Other departments' cross-trainees
+    work it at `shares` of that rate; each has its own work too."""
+    shares = shares or {"Pick": 0.6, "Ship": 0.95, "Receive": 0.95}
+    sizes = sizes or {"Pack": 4, "Pick": 20, "Ship": 20, "Receive": 20}
+    qualified = qualified or {"Pick": 8, "Ship": 6, "Receive": 6}
+    own = {"Pack": "Pack Work", "Pick": "Pick Work", "Ship": "Ship Work", "Receive": "Receive Work"}
+    roster, hours, pday, work, cal = [], [], [], [], []
+    dates = [(TODAY - timedelta(days=i)).isoformat() for i in range(days, 0, -1)]
+    for dept, n in sizes.items():
+        for i in range(n):
+            login = f"zqw_{dept.lower()}{i}"
+            roster.append({"employee_login": login, "shift": SH, "shift_pattern": "DTEST"})
+            names = {own[dept]} | ({"Pack Work"} if dept != "Pack" and i < qualified.get(dept, 0) else set())
+            for name in names:
+                hours.append({"employee_login": login, "fclm_mapped": dept, "shift": SH, "shift_pattern": "DTEST",
+                              "merged_function": name, "trained_status": "Trained"})
+    for day in dates:
+        cal.append({"shift_code": "DTEST", "work_date": day, "hours": 10, "shift": SH})
+        for dept, n in sizes.items():
+            volume = demand if dept == "Pack" else 600 * n
+            pday.append({"work_date": day, "shift": SH, "process": own[dept], "department": dept, "units": volume,
+                         "hours": volume / 100, "plan_units": volume, "plan_rate": plan_rate if dept == "Pack" else 100})
+            for i in range(n):
+                login = f"zqw_{dept.lower()}{i}"
+                if dept == "Pack":
+                    work.append({"work_date": day, "shift": SH, "process": "Pack Work", "employee_login": login,
+                                 "hours": 10, "units": 1000})
+                else:
+                    work.append({"work_date": day, "shift": SH, "process": own[dept], "employee_login": login,
+                                 "hours": 4, "units": 400})
+                    if i < 2:
+                        work.append({"work_date": day, "shift": SH, "process": "Pack Work", "employee_login": login,
+                                     "hours": xt_hours, "units": 100 * shares[dept] * xt_hours})
+    return Prepared({"roster": roster, "hours": hours, "calendar": cal, "process_day": pday, "associate_day": work},
+                    today=TODAY)
+
+
+def rules():
+    S = dict(SETTINGS)
+    sides = {"pick": "ob", "ship": "ob", "receive": "ib", "pack": "ib"}
+
+    def path(dept, target, trained, headcount):
+        return {"target": target, "trained": trained, "headcount": headcount, "source_keys": [dept],
+                "process_key": "pack work", "qualification_key": "pack work", "shift": SH, "sample": False,
+                "label": "x"}
+
+    def review(prep):
+        r = TargetReview(prep, S, {})
+        r.sides = sides
+        return r
+
+    e = review(world()).evaluate_path(path("pick", 8, 8, 20), set())
+    alts = [a["department"] for a in e["alternatives"]]
+    check("a source under 80% of the home team's rate is graded below the minimum",
+          e["source_share"] == 0.6 and e["source_grade"] == "below")
+    check("and a faster source on the same side is offered first, with its cost",
+          e["options"][0]["key"] == "switch" and e["options"][0]["source"] == "Ship"
+          and "95% of the home team's rate" in e["options"][0]["reason"]
+          and e["summary"][1] == e["options"][0]["reason"])
+    check("never one on the other side, however fast", "Receive" not in alts and "Ship" in alts)
+    e = review(world(demand=10000)).evaluate_path(path("pick", 8, 8, 20), set())
+    check("where this source cannot cover the work at any size, a source that can is named even at a higher cost",
+          e["need"] is None and any(a["department"] == "Ship" and a["recommended"] for a in e["alternatives"]))
+    big = world(demand=20000, sizes={"Pack": 4, "Pick": 20, "Ship": 60, "Receive": 20},
+                qualified={"Pick": 8, "Ship": 40, "Receive": 6})
+    need = review(big).evaluate_path(path("ship", 30, 40, 60), set())["need"]
+    e = review(big).evaluate_path(path("ship", need - 1, 40, 60), set())
+    check("a target one short of what the replay needs is kept: inside 10% is noise",
+          e["options"][0]["key"] == "keep" and e["summary"][0] == f"Keep the target at {need - 1}.")
+    e = review(big).evaluate_path(path("ship", need - 10, 40, 60), set())
+    check("a real shortfall is raised, and says nobody needs training when enough are qualified",
+          e["options"][0]["key"] == "increase" and e["options"][0]["new_trainees"] == 0
+          and "nobody needs training" in e["options"][0]["reason"] and "nobody needs training" in " ".join(e["summary"]))
+    e = review(world(plan_rate=300)).evaluate_path(path("ship", 6, 6, 20), set())
+    check("a stale plan does not hold or raise a path the home team's rate says is covered",
+          e["options"][0]["key"] in ("keep", "decrease") and any("of plan; the plan is context" in x for x in e["summary"]))
+    text = " ".join(e["summary"])
+    check("the summary is in plain words: no raw ratios or hit counts",
+          "hits" not in text and "coverage 1.0" not in text and e["summary"][0].endswith("."))
+
+
 def routes():
     prep = fixture()
     definitions = [{"id": 20, "pct": {SH: .2}}, {"id": 21, "pct": {SH: 2 / 3}}]
@@ -229,6 +315,7 @@ def standards_parity():
 
 if __name__ == "__main__":
     engine()
+    rules()
     routes()
     sm_history()
     # Built on a throwaway SQLite database (DB_PATH patched to a temporary

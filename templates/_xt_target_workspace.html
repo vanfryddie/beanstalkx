@@ -112,7 +112,9 @@
       <div class="xtw-verdict xtw-{{ o.tone }}">
         <p>{{ o.label }}</p>
         <strong>{{ p.target }}{% if o.target != p.target %} <span aria-hidden="true">→</span> {{ o.target }}{% endif %} <small>qualified target</small></strong>
-        <div>{{ o.reason }}</div>
+        {% if o.key == 'switch' %}<div>From <strong>{{ o.get('source') }}</strong>.</div>{% endif %}
+        {% if e.get('summary') %}<ul class="xtw-summary">{% for line in e.get('summary') %}<li>{{ line }}</li>{% endfor %}</ul>
+        {% else %}<div>{{ o.reason }}</div>{% endif %}
         {% if o.hire %}<div><strong>+{{ o.hire }}</strong> qualified in {{ e.owner }} for this shift and destination.</div>{% endif %}
         {% if o.new_trainees %}<div>{{ o.new_trainees }} to qualify · {{ number(o.training_hours) }} training hours.</div>{% endif %}
       </div>
@@ -137,6 +139,7 @@
         {% if e.warnings %}
         <ul class="xtw-warnings">{% for warning in e.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>
         {% endif %}
+        {% if e.get('notes') %}<ul class="xtw-notes">{% for note in e.get('notes') %}<li>{{ note }}</li>{% endfor %}</ul>{% endif %}
         <dl>
           <div><dt>{{ 'Sample trained / target' if w.sample else 'Standards trained / target' }}</dt><dd>{{ p.trained }} / {{ p.target }}</dd></div>
           {% if not w.sample %}
@@ -148,15 +151,36 @@
           <div><dt>Average completed units / shift</dt><dd>{{ number(e.average_volume) }}</dd></div>
           <div><dt>Actual UPH / average planned UPH</dt><dd>{{ number(e.actual_uph) }} / {{ number(e.plan_uph) }}</dd></div>
           <div><dt>Home team / this source UPH</dt><dd>{{ number(e.home_uph) }} / {{ number(e.source_uph) }}</dd></div>
+          {% if e.get('source_share') is not none %}<div><dt>This source against the home team · good 90%, minimum 80%</dt>
+            <dd>{{ percent(e.get('source_share')) }} <small>{{ e.get('source_grade') }}</small></dd></div>{% endif %}
           <div><dt>Hours share · home / other departments</dt><dd>{{ percent(e.home_share) }} / {{ percent(e.external_share) }}</dd></div>
           {% if e.unmapped_share %}<div><dt>Hours with unmapped home department</dt><dd>{{ percent(e.unmapped_share) }}</dd></div>{% endif %}
           <div><dt>Source capacity available</dt><dd>{{ e.source_available_shifts }} of {{ e.history_shifts }} shifts</dd></div>
           <div><dt>Peak people deployed from source</dt><dd>{{ e.peak if e.history_shifts else '—' }}</dd></div>
           <div><dt>Current qualified pool coverage</dt><dd>{{ percent(e.coverage) }}</dd></div>
+          {% if e.get('target_coverage') is not none %}<div><dt>Coverage with exactly the target ({{ p.target }}) qualified</dt><dd>{{ percent(e.get('target_coverage')) }}</dd></div>{% endif %}
+          {% if e.get('need') is not none %}<div><dt>Smallest qualified pool that meets the threshold · tolerance ±{{ e.get('band') }}</dt><dd>{{ e.get('need') }}</dd></div>{% endif %}
           {% if o.target != p.target or o.hire or o.key == 'fill' %}
           <div><dt>Coverage with proposed option{% if o.volume_factor > 1 %} · +10% volume test{% endif %}</dt><dd>{{ percent(o.coverage) }}</dd></div>
           {% endif %}
         </dl>
+        {% if e.get('alternatives') %}
+        <h4 class="xtw-alt-title">Other sources on the same side</h4>
+        <div class="xtw-table-scroll" tabindex="0" aria-label="Other sources compared">
+          <table class="xtw-table xtw-alt">
+            <thead><tr><th scope="col">Department</th><th scope="col">Rate vs home team</th><th scope="col">Qualified / people</th>
+              <th scope="col">Target needed</th><th scope="col">To train</th><th scope="col">Spare shifts</th></tr></thead>
+            <tbody>
+              {% for a in e.get('alternatives') %}
+              <tr class="{{ 'is-recommended' if a.recommended }}"><th scope="row">{{ a.department }}{% if a.recommended %} <small>worth considering</small>{% endif %}</th>
+                <td>{{ percent(a.share) }} <small>{{ a.grade }}</small></td><td>{{ a.qualified }} / {{ a.people }}</td>
+                <td>{{ a.target }}</td><td>{{ a.new_trainees }}{% if a.training_hours %} <small>{{ number(a.training_hours) }} h</small>{% endif %}</td>
+                <td>{{ a.spare_shifts }} of {{ a.shifts }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
       </section>
 
       <details class="xtw-assumptions">
@@ -167,6 +191,7 @@
           {% if p.qualification_jobs %}<li>Pack Singles counts each associate once if trained on any SM job. Workload and rates use the combined process and its historical job mix. Coverage is an estimate for the group.</li>{% endif %}
           <li>Coverage replays historical workload, observed attendance and known commitments. Missing source capacity receives no credit. The model uses recorded shift length or a configured fallback of {{ number(w.settings.shift_hours) }} hours.</li>
           <li>Other configured sources are held at their current qualified depth{% if e.peer_sources %} ({{ e.peer_sources | join(', ') }}){% endif %}. Review the combined effect before making several target changes.</li>
+          <li>Rates are judged against the home team on the same work and shift: a cross-trainee group at 90% of it is good, at 80% the least that counts as covering the work. The planned rate is shown as context and is used only where the home team has no measured rate. A change within 10% of the target is not proposed.</li>
           <li>Lower targets preserve peak source use. Completed-volume cuts also require a longer record and a 10% volume stress test.</li>
           {% if e.owner %}
           <li>Destination owner {{ e.owner }}. {% if e.owner_how == 'answer' %}Confirmed in Configuration.{% elif e.owner_how == 'volume' %}Taken from the process volume import.{% else %}Inferred from qualification records. Confirm ownership in Configuration.{% endif %}</li>

@@ -114,3 +114,17 @@
   .xtw-overview div:nth-child(3) { border-inline-start: 0; }
   .xtw-evidence dd { max-width: 44%; }
 }
+
+/* Plain-language reasons under the verdict, notes, and other sources compared. */
+.xtw-summary { margin: 8px 0 0; padding-left: 1.1em; font-size: 13px; line-height: 1.5; color: var(--ink); }
+.xtw-summary li { margin: 2px 0; }
+.xtw-notes { margin: 0 0 8px; padding-left: 1.1em; font-size: 12px; color: var(--text-lo); }
+.xtw-alt-title { margin: 14px 0 6px; font-size: 13px; }
+.xtw-alt tr.is-recommended th { color: var(--aws-blue); }
+/* The comparison sits in the narrow decision panel: it keeps its columns
+   readable and scrolls sideways inside its own box instead of squeezing
+   the department name to a letter a line. */
+.xtw-alt { min-width: 560px; }
+.xtw-alt th:first-child { width: auto; min-width: 9rem; white-space: normal; }
+.xtw-alt th, .xtw-alt td { padding: 8px 10px; white-space: nowrap; }
+.xtw-alt th small { display: block; white-space: normal; font-weight: 400; }

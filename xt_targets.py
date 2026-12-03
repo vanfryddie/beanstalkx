@@ -7,6 +7,22 @@ import xt_labour
 import xt_planning as planning
 import xt_processes
 
+# Cross-trainees are judged against the home team's own rate on the same
+# process and shift, not against the plan: 90% of it is good, 80% the
+# least that counts as covering the work (the site's standard, 3 Dec). The
+# plan rate is stale more often than not — Rebin ran at 157% of it — and
+# as the sole test it held or raised targets that the floor was meeting.
+XT_RATE_GOOD = planning.XT_RATE_GOOD
+XT_RATE_MIN = planning.XT_RATE_MIN
+# A switch is only worth the disruption for a clear gain in rate.
+XT_SWITCH_GAIN = 0.10
+
+
+def rate_grade(share):
+    if share is None:
+        return None
+    return "good" if share >= XT_RATE_GOOD - 1e-9 else ("acceptable" if share >= XT_RATE_MIN - 1e-9 else "below")
+
 
 class TargetReview(xt_labour.Review):
     def __init__(self, prep, settings, plans):
@@ -30,7 +46,13 @@ class TargetReview(xt_labour.Review):
         elsewhere = self.booked[day, shift][person] - self.booked_process[day, shift, process][person]
         return max(0, length - elsewhere)
 
-    def evaluate_path(self, path, sibling_sources):
+    # Departments' sides (ib / ob), inferred from the standards by the
+    # caller: a switch is only offered between departments on the same side
+    # as the current source. Moving an outbound team's cross-training to
+    # another outbound team makes sense; to an inbound one, it does not.
+    sides = {}
+
+    def evaluate_path(self, path, sibling_sources, explore=True):
         prep = self.prep
         p, q, shift = path["process_key"], path["qualification_key"], path["shift"]
         target, trained = path["target"], path["trained"]
@@ -61,6 +83,9 @@ class TargetReview(xt_labour.Review):
         for d in sources:
             route_rate_sums.update(self.rates[p, shift][d])
         route_uph = self._rate(route_rate_sums)
+        # The rate the shift's work is measured in: the home team's own,
+        # actual one; the plan only where the home team has no measured rate.
+        home_rate = rates.get(owner) if owner else None
 
         days, actual_units, actual_worked, planned_rates = [], [], [], []
         planned_count = measured_count = hit_count = rate_misses = peak = usable_days = 0
@@ -165,7 +190,13 @@ class TargetReview(xt_labour.Review):
                 if home_hires:
                     groups.append((rates[owner] or 0, home_hires * home_attendance * length))
                 need = demand * factor
-                budget = need / plan_rate if plan_rate else float("inf")
+                # Hours the work may take: the home team's pace, with room for
+                # cross-trainees at the minimum share of it. A group slower
+                # than that cannot cover the work on its own hours; the plan
+                # no longer caps it, and a stale plan no longer fails a shift
+                # the floor was meeting.
+                pace = home_rate or plan_rate
+                budget = need / (pace * XT_RATE_MIN) if pace else float("inf")
                 output = 0
                 for rate, hours in sorted(groups, reverse=True):
                     spend = min(budget, hours)
@@ -227,8 +258,19 @@ class TargetReview(xt_labour.Review):
         if not prep.has_roster:
             warnings.append("Import the current employee roster before sizing this path.")
         elif not path["sample"] and (pool_size != path["headcount"] or qualified != trained):
-            record["pool_match"] = False
-            warnings.append(f"The active roster shows {qualified} qualified out of {pool_size}; Standards shows {trained} out of {path['headcount']}. Reconcile the imports before changing the target.")
+            # Two imports taken at different times rarely agree to the person.
+            # A small difference is noted; only a material one holds the path,
+            # or nearly every standard sat on "Hold for review" (3 Dec).
+            close = (abs(pool_size - path["headcount"]) <= 0.1 * max(pool_size, path["headcount"] or 0)
+                     and abs(qualified - trained) <= 0.1 * max(qualified, trained or 0))
+            note = (f"The active roster shows {qualified} qualified out of {pool_size}; Standards shows {trained} "
+                    f"out of {path['headcount']}.")
+            if close:
+                record["pool_match"] = "close"
+                record.setdefault("notes", []).append(note + " Close enough to judge on.")
+            else:
+                record["pool_match"] = False
+                warnings.append(note + " Reconcile the imports before changing the target.")
         else:
             record["pool_match"] = True
         if target > pool_size and record["pool_match"]:
@@ -248,6 +290,7 @@ class TargetReview(xt_labour.Review):
         if warnings:
             record["warnings"] = warnings
             record["options"] = [option("hold", target, warnings[0])]
+            record["summary"] = [f"Hold the target at {target} until this is checked: {warnings[0]}"]
             return record
 
         current = coverage()
@@ -269,35 +312,54 @@ class TargetReview(xt_labour.Review):
                     low = mid + 1
             return low
 
+        # A move of one or two on a pool of thirty-five is noise in a replay
+        # of a few weeks (35 -> 36 was proposed, 3 Dec). The tolerance is a
+        # share of the target, rounded down: on a pool of four, one person
+        # is a real change and is still proposed.
+        band = int(target * self.settings.get("band_pct", 10.0) / 100.0)
+        share = (route_uph / home_rate) if (route_uph and home_rate and not home_path) else None
+        record.update(band=band, home_rate=round(home_rate, 1) if home_rate else None,
+                      source_share=round(share, 3) if share is not None else None, source_grade=rate_grade(share))
         need = minimum_target(1)
+        record["need"] = need
         options = [hold]
-        if need is not None and need > target:
-            options.insert(0, option("increase", need, "The configured target falls short when qualified capacity is replayed against historical demand.",
-                                     coverage(need)))
+        if need is not None and need > target + band:
+            reason = (f"The replay needs {need} qualified to cover the work on {round(bar * 100)}% of shifts; "
+                      f"{target} falls short.")
+            if trained >= need:
+                reason += f" {trained} are qualified already, so nobody needs training: the target only records it."
+            options.insert(0, option("increase", need, reason, coverage(need)))
         elif need is not None and current < bar and trained < target:
             options.insert(0, option("fill", target, "Complete qualifications against the existing target before changing it.",
                                      target_as_qualified))
-        elif need is not None and current >= bar:
+        elif need is not None:
             buffered = planned_count < minimum
             stress = xt_labour.OBSERVED_VOLUME_BUFFER if buffered else 1
             can_cut = owner_confirmed and not protected and (
                 not buffered or (len(days) >= max(20, minimum * 2) and measured_count >= minimum
                                  and hit_count / measured_count >= bar))
-            cut = minimum_target(stress) if can_cut and need < target else None
+            cut = minimum_target(stress) if can_cut and need < target - band else None
             reduced = max(cut, peak) if cut is not None else None
-            if reduced is not None and reduced < target:
+            if reduced is not None and reduced < target - band:
                 options.insert(0, option("decrease", reduced, "The smaller pool still clears the coverage threshold and retains the observed peak from this source.",
                                          coverage(reduced, stress), stress))
             else:
-                reason = "The existing target is supported by the replay."
-                if need < target:
+                if need > target:
+                    reason = (f"The replay asks for {need}, within ±{band} of {target}: too small a move to be sure of "
+                              f"on this record.")
+                elif need < target:
                     reason = ("Protect the pool through " + protected["name"] + "." if protected else
                               "The evidence does not yet support lowering the target.")
+                else:
+                    reason = "The existing target is what the replay needs."
                 hold.update(key="keep", reason=reason)
-        elif need is None:
+        else:
             reason = "Even a fully qualified source pool does not meet the coverage threshold."
-            if measured_count and rate_misses > measured_count / 2:
-                reason = "More than half of measured shifts missed rate. Check throughput before changing the target."
+            if share is not None and share < XT_RATE_MIN:
+                reason = (f"Cross-trainees from this source work at {share:.0%} of the home team's rate, under the "
+                          f"{XT_RATE_MIN:.0%} minimum: more of them would not cover the work. Find out why first.")
+            elif not home_rate and measured_count and rate_misses > measured_count / 2:
+                reason = "More than half of measured shifts missed the planned rate, and the home team has no measured rate to judge by."
             elif owner_confirmed and home_attendance and hour_short_days >= minimum and (allowed is None or owner in allowed):
                 # Estimate a home-capacity alternative for this destination only.
                 # Never infer a hire from a low rate or missing planned units.
@@ -313,5 +375,119 @@ class TargetReview(xt_labour.Review):
                     options.insert(0, option("hire", target, "Review additional qualified home capacity. Expanding this source pool alone does not close the recorded hours gap.",
                                              coverage(home_hires=low), hire=low))
             hold["reason"] = reason
+
+        # Another source on the same side, if its cross-trainees are clearly
+        # better on this work and it can spare the people. Offered first only
+        # when this source is under the minimum rate, or cannot cover the
+        # work at any size; otherwise listed beside the decision.
+        if explore and not home_path and home_rate and self.sides:
+            alternatives = self._switch_candidates(path, sibling_sources, sources, owner, allowed, shift, p,
+                                                   home_rate, share, need, trained, hours_per_person, usable_days)
+            record["alternatives"] = alternatives
+            best = next((a for a in alternatives if a["recommended"]), None)
+            if best:
+                switch = {"key": "switch", "target": best["target"], "source": best["department"],
+                          "coverage": best["coverage"], "volume_factor": 1, "new_trainees": best["new_trainees"],
+                          "hire": None, "training_hours": best["training_hours"], "reason": best["why"]}
+                if (share is not None and share < XT_RATE_MIN) or need is None:
+                    options.insert(0, switch)
+                else:
+                    options.append(switch)
         record["options"] = options
+        record["summary"] = self._summary(record, options[0], path, len(days), target, trained, bar, share)
         return record
+
+    def _switch_candidates(self, path, sibling_sources, sources, owner, allowed, shift, p, home_rate, share, need,
+                           trained, hours_per_person, usable_days):
+        """Departments on the same side as this path's source, compared on
+        what decides a switch: their cross-trainees' rate on this work
+        against the home team, the target they would need, how many of
+        them are qualified already, the training hours, and on how many
+        shifts they had people to spare."""
+        prep = self.prep
+        side_votes = {self.sides.get(d) for d in sources} - {None}
+        if len(side_votes) != 1:
+            return []
+        side = side_votes.pop()
+        current_cost = max(0, (need or path["target"]) - trained)
+        out = []
+        for d in sorted(self.sides):
+            if self.sides[d] != side or d in sources or d == owner or (allowed is not None and d not in allowed):
+                continue
+            people = prep.people.get((d, shift), set())
+            rate = self._rate(self.rates[p, shift][d])
+            if not people or rate is None:
+                continue
+            qualified = len(people & prep.trained_by_shift.get((path["qualification_key"], shift), set()))
+            trial = self.evaluate_path(dict(path, source_keys=[d], headcount=len(people), trained=qualified),
+                                       sibling_sources, explore=False)
+            if trial.get("warnings") or trial.get("need") is None:
+                continue
+            target = trial["need"]
+            new = max(0, target - qualified)
+            d_share = rate / home_rate
+            better = d_share >= XT_RATE_GOOD - 1e-9 and (share is None or share < XT_RATE_MIN
+                                                          or d_share >= share + XT_SWITCH_GAIN)
+            # Where this source cannot cover the work at any size, one that can
+            # is worth naming even at a higher training cost.
+            cheaper = need is None or new <= current_cost + max(2, round(0.1 * target))
+            spare = trial.get("source_available_shifts") or 0
+            recommended = better and cheaper and spare >= 0.8 * usable_days
+            name = prep.departments.get(d, d)
+            why = (f"Cross-trainees from {name} work at {d_share:.0%} of the home team's rate"
+                   + (f", against {share:.0%} from the current source" if share is not None else "")
+                   + f"; {qualified} are qualified already, so a target of {target} means {new} to train"
+                   + (f" ({round(new * hours_per_person):,} hours)" if new else "")
+                   + f", and they had people to spare on {spare} of {trial.get('history_shifts')} shifts.")
+            out.append({"department": name, "share": round(d_share, 3), "grade": rate_grade(d_share), "rate": rate,
+                        "qualified": qualified, "people": len(people), "target": target, "new_trainees": new,
+                        "training_hours": round(new * hours_per_person, 1) if new else None,
+                        "coverage": trial.get("coverage"), "spare_shifts": spare,
+                        "shifts": trial.get("history_shifts"), "recommended": recommended, "why": why})
+        return sorted(out, key=lambda a: (not a["recommended"], -a["share"], a["new_trainees"]))[:5]
+
+    def _summary(self, record, choice, path, n, target, trained, bar, share):
+        """The decision and its reasons in plain sentences, every figure one
+        the evidence below shows. What the panel leads with."""
+        lines = []
+        key, new_target = choice["key"], choice["target"]
+        if key == "increase":
+            lines.append(f"Raise the target from {target} to {new_target}.")
+        elif key == "decrease":
+            lines.append(f"Lower the target from {target} to {new_target}.")
+        elif key == "fill":
+            lines.append(f"Keep the target at {target} and qualify {target - trained} more to reach it.")
+        elif key == "switch":
+            lines.append(f"Consider moving this standard to {choice['source']}, with a target of {new_target}.")
+            lines.append(choice["reason"])
+        elif key == "hire":
+            lines.append(f"Keep the target at {target}; the gap is home-team capacity, not training.")
+        elif key == "keep":
+            lines.append(f"Keep the target at {target}.")
+        else:
+            lines.append(f"Hold the target at {target} until this is checked: {choice['reason']}")
+            return lines
+        if n:
+            season = f" {record['season']}" if record.get("season") and record.get("season_basis") else ""
+            at_target = record.get("target_coverage")
+            text = f"Replayed over {n}{season} {path['shift']} shifts"
+            if at_target is not None:
+                text += f", {target} qualified would have covered the work on {round(at_target * n)}"
+            need = record.get("need")
+            if need is not None and need != target:
+                text += f"; {need} covers at least {round(bar * 100)}% of them"
+            lines.append(text + ".")
+        if key in ("increase", "keep") and trained >= max(target, new_target or 0):
+            lines.append(f"{trained} are qualified now, so nobody needs training.")
+        elif choice.get("new_trainees"):
+            lines.append(f"{choice['new_trainees']} more to qualify, about {round(choice['training_hours'] or 0):,} training hours.")
+        if share is not None:
+            word = {"good": "good", "acceptable": "acceptable", "below": "below the minimum"}[record["source_grade"]]
+            lines.append(f"Cross-trainees from this source work at {share:.0%} of the home team's rate: {word} "
+                         f"({XT_RATE_GOOD:.0%} is good, {XT_RATE_MIN:.0%} the minimum).")
+        if record.get("actual_uph") and record.get("plan_uph"):
+            lines.append(f"The process ran at {record['actual_uph'] / record['plan_uph']:.0%} of plan; the plan is context "
+                         f"here, not the test.")
+        if n and n < 2 * self.settings["min_shifts"]:
+            lines.append(f"{n} shifts is a short record, so treat any change as provisional.")
+        return lines

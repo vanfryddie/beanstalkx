@@ -67,7 +67,10 @@ class Review:
         need = 0.0
         for p in own:
             row = prep.pday[day, shift, p]
-            rate = self._plan_rate(p, shift, row) or self._rate(self.rates[p, shift][department])
+            # The team's own measured pace on its own work first: converted at
+            # a plan it beats, its work looked longer than it was and it could
+            # never spare anyone. The plan stands in where nothing is measured.
+            rate = self._rate(self.rates[p, shift][department]) or self._plan_rate(p, shift, row)
             volume = row["plan_units"] if row.get("plan_units") is not None else (row.get("units") or 0)
             tracked = self.work_hours[day, shift, p][department]
             if volume and not rate and not row.get("hours") and not tracked:

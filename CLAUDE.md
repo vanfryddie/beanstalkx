@@ -262,6 +262,36 @@ feeds it an invented site for the **Sample data** toggle.
   also given as the whole percentage that reaches it (`pct_for`, rounded
   up), in the grid, the evidence and the AI's labels. The model is told
   the share. Internal targets are counts and stay counts.
+- **Rates are judged against the veterans, not the plan** (3 Dec, the
+  site's standard). Cross-trainees at 90% of the veterans' rate on the
+  same work are good, 80% the minimum (`XT_RATE_GOOD` / `XT_RATE_MIN`,
+  shared by the replay and the workspace).
+  - A shift missed when its planned volume was not done, never for
+    running under plan rate.
+  - `shift_diagnosis` counts units lost to rate against the veterans'
+    usual pace (cross-trainees against 80% of it), so veterans steady
+    under a stale plan read as hours, not rate.
+  - The workspace (`xt_targets`) sizes demand at the home team's actual
+    pace with room for cross-trainees at the minimum.
+  - Donors' own work is converted at their measured rate before the plan
+    (`xt_labour._spare`, `_replay_days`).
+  - The plan is reported as context everywhere and used only where
+    nothing is measured.
+- **The workspace's decisions** (`xt_targets.TargetReview`):
+  - No change inside 10% of the target, rounded down: 35 → 36 had been
+    proposed.
+  - An increase that needs nobody trained says so.
+  - A small roster/Standards difference (within 10%) is a note, not a
+    hold.
+  - A plain-language `summary` leads the panel.
+  - **Switches** (`_switch_candidates`) are offered only between
+    departments on the same side as the current source
+    (`_xt_department_sides`, read from the standards' inbound/outbound
+    groups). They are compared on rate against the home team, the
+    target needed, people already qualified, training hours and spare
+    shifts. A switch leads only where the current source is under the
+    minimum or cannot cover the work.
+  - LDOC's brief says the same.
 - **The model is called LDOC on every page**, never by the model's own
   name (2 Dec, the site's call): "Get LDOC's recommendation", "Review
   with LDOC". Pages that say "the AI" generically still do.

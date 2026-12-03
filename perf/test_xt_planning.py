@@ -1029,21 +1029,27 @@ d = c["diagnosis"]
 check("four veterans at 100 and two cross-trainees at 80: every shift short of hours, so people",
       d["n"] == 10 and d["missed"] == 10 and d["causes"] == {"people": 10} and not d["drivers"], d["causes"])
 row = d["rows"][0]
-check("and the shift says by how many: 60 hours worked against 66.7 needed, about 0.7 of a person",
-      row["hours"] == 60 and row["needed_hours"] == 66.7 and row["people_short"] == 0.7, row)
+check("and the shift says by how many: 60 hours worked against 64.3 needed at its own pace, about 0.4 of a person",
+      row["hours"] == 60 and row["needed_hours"] == 64.3 and row["people_short"] == 0.4, row)
+# The plan is context, not the test (3 Dec): veterans steady at their own
+# usual pace under a plan set higher are not a rate problem. Cross-trainees
+# are judged against the veterans: 80% of their rate is the minimum.
 slow = world(vet_units=800)
 c = cell(slow, 2)
 d = c["diagnosis"]
-check("veterans at 80 against a plan of 90: the hours were there, the rate was not",
-      d["causes"] == {"rate": 10}, d["causes"])
-check("and the low rate is put on the veterans, at their usual rate (a standing gap, not a bad day)",
-      d["drivers"] == [{"driver": "veterans", "detail": "at their usual rate, which is under plan", "n": 10}], d["drivers"])
-check("so the increase the replay wants (to 3) is withheld: fix the rate first, target kept",
-      c["verdict"] == "fix_rate" and c["rate_from"] == 3 and c["new_target"] is None and c["training_hours"] == 0,
+check("veterans at their own usual 80 against a plan of 90: no rate loss, the shortfall is hours",
+      d["causes"] == {"people": 10} and not d["drivers"] and c["verdict"] == "increase", (d["causes"], c["verdict"]))
+c = cell(world(vets=4, xt_units=500), 2)
+d = c["diagnosis"]
+check("cross-trainees at 50% of the veterans' rate, under the 80% minimum: the rate is theirs",
+      d["drivers"] == [{"driver": "cross-trainees", "detail": "at their usual rate, under 80% of the veterans'", "n": 10}],
+      d["drivers"])
+check("so the increase the replay wants is withheld: fix the rate first, target kept",
+      c["verdict"] == "fix_rate" and c["new_target"] is None and c["training_hours"] == 0,
       (c["verdict"], c.get("rate_from")))
 check("and the evidence says more cross-trainees would not fix it",
       any("lost to rate, not to people" in x for x in c["evidence"])
-      and any("would not have fixed these shifts" in x for x in c["evidence"]), c["evidence"])
+      and any("kept until the rate is looked at" in x for x in c["evidence"]), c["evidence"])
 check("the same shortfall from people is still an increase",
       cell(world(vets=4), 2)["verdict"] == "increase")
 c = X.evaluate(world(vets=4), [{"process": "Pack", "shift": "early", "target": 2, "source_departments": ["Pick"]}],

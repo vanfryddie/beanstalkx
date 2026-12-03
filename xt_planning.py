@@ -351,8 +351,10 @@ def _replay_days(prep, process, shift, sources, vet_rate, xt_rates, keep_day=Non
         if own_hours.get(process) and sum(own_hours.values()):
             vets = vets * own_hours[process] / sum(own_hours.values())
         actual_rate = (row["units"] / row["hours"]) if row.get("units") and row.get("hours") else None
-        missed = bool((row.get("plan_units") and (row.get("units") or 0) < row["plan_units"] * 0.999)
-                      or (row.get("plan_rate") and actual_rate and actual_rate < row["plan_rate"]))
+        # Missed means the planned volume was not done. A shift that did its
+        # volume under the planned rate is not a miss: the plan is context,
+        # and a stale one made every shift a miss (3 Dec).
+        missed = bool(row.get("plan_units") and (row.get("units") or 0) < row["plan_units"] * 0.999)
         xt_working = Counter(prep.home_key.get(l, "") for l, _u, h in prep.work.get((d, s, process), ())
                              if h and prep.home_key.get(l, "") != owner)
         days.append({
@@ -893,6 +895,13 @@ def _weights(sources):
 
 # -- why each shift met plan or did not ---------------------------------------
 
+# The site's standard for cross-trainees (3 Dec): 90% of the veterans' rate
+# on the same work is good, 80% the least that counts as covering it. The
+# workspace (xt_targets) applies the same two numbers.
+XT_RATE_GOOD = 0.90
+XT_RATE_MIN = 0.80
+
+
 def shift_diagnosis(prep, cell):
     """Every replayed shift of one standard, and why it met plan or did
     not. A shift misses plan for one of two reasons, and they need
@@ -928,13 +937,22 @@ def shift_diagnosis(prep, cell):
         rate = units / hours if hours else None
         vet_rate = groups["vet"][0] / groups["vet"][1] if groups["vet"][1] else None
         xt_rate = groups["xt"][0] / groups["xt"][1] if groups["xt"][1] else None
-        needed = plan_units / plan_rate if plan_units and plan_rate else None
-        # The units a shift fell short by split exactly in two: the hours
-        # it did not have, at plan rate, and the hours it had, worked
-        # under plan rate. Whichever is three quarters or more of the
-        # shortfall is the cause; otherwise it was both.
-        hours_part = max(0.0, (needed - hours) * plan_rate) if needed else 0.0
-        rate_part = max(0.0, hours * (plan_rate - rate)) if plan_rate and rate else 0.0
+        # The pace the shift is judged at is the veterans' usual one on this
+        # process; the plan only where they have none. Cross-trainees are
+        # expected at XT_RATE_MIN of it: below that, their hours lose units
+        # to rate; at or above it, they do not (the site's standard, 3 Dec).
+        ref = vet_norm or plan_rate
+        expected = (groups["vet"][1] * ref + groups["xt"][1] * ref * XT_RATE_MIN) if ref else 0.0
+        # The units a shift fell short by split exactly in two: lost to rate
+        # (hours worked under those paces) and lost to hours (the people it
+        # did not have). Three quarters or more of one is the cause;
+        # otherwise it was both.
+        shortfall = max(0.0, (plan_units or 0.0) - units)
+        rate_part = min(shortfall, max(0.0, expected - units)) if ref else 0.0
+        hours_part = shortfall - rate_part
+        # The hours short, at the pace the shift's own mix of people ran.
+        pace = rate or ref
+        needed = (hours + hours_part / pace) if plan_units and pace else None
         short_hours = hours_part > 0
         rate_low = rate_part > 0
         cause = driver = driver_detail = None
@@ -950,14 +968,15 @@ def shift_diagnosis(prep, cell):
                 cause = "both"
             causes[cause] += 1
         if cause in ("rate", "both"):
-            lost = {g: max(0.0, groups[g][1] * plan_rate - groups[g][0]) for g in groups}
+            lost = {"vet": max(0.0, groups["vet"][1] * ref - groups["vet"][0]),
+                    "xt": max(0.0, groups["xt"][1] * ref * XT_RATE_MIN - groups["xt"][0])}
             driver = "veterans" if lost["vet"] >= lost["xt"] else "cross-trainees"
             g_rate, g_norm = (vet_rate, vet_norm) if driver == "veterans" else (xt_rate, xt_norm)
-            # Below their own usual rate is a bad day; at their usual rate
-            # is a standing gap between that group and the plan, which no
-            # single day explains and a bigger pool of them makes worse.
+            # Below their own usual rate is a bad day. Cross-trainees at their
+            # usual rate but under the minimum share of the veterans' is a
+            # standing gap, which more of them makes worse, not better.
             driver_detail = ("below their usual rate" if g_rate and g_norm and g_rate < g_norm * 0.95
-                             else "at their usual rate, which is under plan")
+                             else f"at their usual rate, under {XT_RATE_MIN:.0%} of the veterans'")
             drivers[(driver, driver_detail)] += 1
         lend = {prep.departments.get(S, S): round(min(target * w * d["share"][S], max(0.0, d["spare"][S])), 1)
                 for S, w in weights.items()}
@@ -965,8 +984,8 @@ def shift_diagnosis(prep, cell):
             "day": day, "weekday": date.fromisoformat(day).strftime("%a"),
             "plan_units": plan_units, "units": units, "hours": round(hours, 1), "needed_hours":
             round(needed, 1) if needed else None, "people_short": round((needed - hours) / d["length"], 1)
-            if short_hours else 0, "units_short_people": round(hours_part), "units_short_rate": round(rate_part),
-            "plan_rate": round(plan_rate, 1) if plan_rate else None,
+            if short_hours and needed else 0, "units_short_people": round(hours_part), "units_short_rate": round(rate_part),
+            "plan_rate": round(plan_rate, 1) if plan_rate else None, "ref_rate": round(ref, 1) if ref else None,
             "rate": round(rate, 1) if rate else None,
             "vet_hours": round(groups["vet"][1], 1), "vet_rate": round(vet_rate, 1) if vet_rate else None,
             "xt_hours": round(groups["xt"][1], 1), "xt_rate": round(xt_rate, 1) if xt_rate else None,
