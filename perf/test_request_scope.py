@@ -167,6 +167,82 @@ finally:
     db.end_request_scope()
     db.set_current_site("SCN2")
 
+print("\nThreaded workers (3 Dec)")
+# The web workers run threads (Procfile: gthread). Three sync workers on a
+# 2 GB instance were all held by requests waiting on the model, the health
+# check went unanswered, and a cache of seven 120 MB entries per worker
+# ran the instance out of memory: 502s until it was replaced.
+cache = application._PrepCache(2)
+cache.put("a", 1); cache.put("b", 2); cache.get("a"); cache.put("c", 3)
+check("the prepared-data cache keeps a few entries, the least recently used dropped first",
+      len(cache) == 2 and cache.get("a") == 1 and cache.get("b") is None and cache.get("c") == 3)
+check("and the app's own is capped", application.XT_PREP_CACHE_SIZE <= 3
+      and isinstance(application._XT_PREP_CACHE, application._PrepCache))
+procfile = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Procfile")).read()
+check("the Procfile runs threaded workers, fewer processes, recycled now and then",
+      "--worker-class gthread" in procfile and "--threads" in procfile and "--workers 2" in procfile
+      and "--max-requests" in procfile, procfile)
+if db.USE_POSTGRES:
+    threads = int(procfile.split("--threads")[1].split()[0])
+    check("each worker's connection pool covers its threads and background work", db.PG_POOL_MAX >= threads + 4,
+          (db.PG_POOL_MAX, threads))
+# Many threads through the real app at once: the model tab on sample data
+# builds and shares the prepared data; a clear from another save landing
+# between one thread's store and read once raised KeyError.
+errors, codes = [], []
+
+
+def hit(n):
+    try:
+        c = application.application.test_client()
+        with c.session_transaction() as sess:
+            sess["login"], sess["role"], sess["auth_source"], sess["site"] = "admin", "admin", "manual", "SCN2"
+        for i in range(3):
+            if n % 3 == 0 and i == 1:
+                application._XT_PREP_CACHE.clear()
+            codes.append(c.get("/ld-management/cross-training?tab=model&sample=1", follow_redirects=True).status_code)
+    except Exception:
+        errors.append(traceback.format_exc()[-300:])
+
+
+workers = [threading.Thread(target=hit, args=(n,)) for n in range(8)]
+for w in workers:
+    w.start()
+for w in workers:
+    w.join()
+check("eight threads through the model tab at once, the cache cleared under them, every page served",
+      not errors and codes and set(codes) == {200} and len(codes) == 24, (errors[:1], sorted(set(codes))))
+# Lists of a few hundred codes and a forced thread switch every
+# microsecond: the window between storing a list and its index is then
+# wide enough that a two-step store is caught out in a few thousand calls.
+shift_codes_a = [{"code": f"A{i}"} for i in range(400)]
+shift_codes_b = [{"code": f"B{i}"} for i in range(400)]
+mixed = []
+
+
+start_together = threading.Barrier(4)
+
+
+def index_race(codes, code):
+    start_together.wait()
+    for _ in range(10000):
+        if code not in db._shift_code_index(codes):
+            mixed.append(code)
+            return
+
+
+switch = sys.getswitchinterval()
+sys.setswitchinterval(1e-6)
+try:
+    racers = [threading.Thread(target=index_race, args=(c, c[0]["code"])) for c in (shift_codes_a, shift_codes_b) * 2]
+    for r in racers:
+        r.start()
+    for r in racers:
+        r.join()
+finally:
+    sys.setswitchinterval(switch)
+check("the shift-code index never answers one list with another's, across threads", not mixed, mixed[:3])
+
 print("\n" + "=" * 60)
 if FAILURES:
     print(f"{len(FAILURES)} FAILURE(S): {FAILURES}")

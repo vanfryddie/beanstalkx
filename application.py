@@ -24,6 +24,7 @@ import xt_labour
 import xt_processes
 import xt_targets
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+import threading
 import time
 
 application = Flask(__name__)
@@ -5349,7 +5350,50 @@ def _xt_eval_settings():
     }
 
 
-_XT_PREP_CACHE = {}
+class _PrepCache:
+    """The prepared replay data, kept between requests: a few entries,
+    least recently used dropped first, under a lock.
+
+    One entry is about 120 MB at a site of 2,500 people over nine weeks.
+    The cache once kept seven per worker, three workers on a 2 GB
+    instance: the instance ran out of memory, workers were killed in the
+    middle of requests, and the load balancer answered 502 until the
+    instance was replaced (3 Dec). The web workers are threaded now
+    (Procfile), so the threads of one process share these entries, and
+    the lock keeps one thread's clear from landing between another's
+    store and read."""
+
+    def __init__(self, size):
+        from collections import OrderedDict
+        self.size, self._items, self._lock = size, OrderedDict(), threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            value = self._items.get(key)
+            if value is not None:
+                self._items.move_to_end(key)
+            return value
+
+    def put(self, key, value):
+        with self._lock:
+            self._items[key] = value
+            self._items.move_to_end(key)
+            while len(self._items) > self.size:
+                self._items.popitem(last=False)
+        return value
+
+    def clear(self):
+        with self._lock:
+            self._items.clear()
+
+    def __len__(self):
+        return len(self._items)
+
+
+# Two: the standards window and the labour mix's, which a model tab page
+# builds together. The sample's invented site is one more.
+XT_PREP_CACHE_SIZE = 3
+_XT_PREP_CACHE = _PrepCache(XT_PREP_CACHE_SIZE)
 
 
 def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
@@ -5370,9 +5414,8 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
     fclm_point = None if sample else db._fclm_data_mark()
     key = (db.get_current_site(), bool(sample), weeks, newest, date.today().isoformat(),
            hash(fingerprint), shift_hours, context, fclm_point, combine_sm)
-    if key not in _XT_PREP_CACHE:
-        if len(_XT_PREP_CACHE) > 6:
-            _XT_PREP_CACHE.clear()
+    entry = _XT_PREP_CACHE.get(key)
+    if entry is None:
         if sample:
             # One invented site per day and set of standards, shared by
             # every window: the standards replay and the labour mix must
@@ -5381,20 +5424,20 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
             # whole quarter for the mix, and the 26-week window simply shows
             # what there is (the grid prints the dates it covers).
             sample_key = ("sample",) + key[:1] + key[3:6]
-            if sample_key not in _XT_PREP_CACHE:
+            data = _XT_PREP_CACHE.get(sample_key)
+            if data is None:
                 homes = db.xt_process_home_departments()
-                _XT_PREP_CACHE[sample_key] = xt_planning.sample_data(
+                data = _XT_PREP_CACHE.put(sample_key, xt_planning.sample_data(
                     paths, owners={p["process"]: homes.get(p["process"]) for p in paths if p.get("process")},
-                    weeks=XT_MIX_WEEKS + 4)
-            data = _XT_PREP_CACHE[sample_key]
+                    weeks=XT_MIX_WEEKS + 4))
         else:
             since = (date.today() - timedelta(weeks=weeks + 1)).isoformat()
             data = db.load_planning_data(since=since)
         if combine_sm:
             data = xt_processes.roll_up_sm_history(data)
-        _XT_PREP_CACHE[key] = (xt_planning.Prepared(data, window_weeks=weeks, shift_hours=shift_hours),
-                               {"evaluations": {}})
-    return _XT_PREP_CACHE[key]
+        entry = _XT_PREP_CACHE.put(key, (xt_planning.Prepared(data, window_weeks=weeks, shift_hours=shift_hours),
+                                         {"evaluations": {}}))
+    return entry
 
 
 def _xt_pct_note(cell):

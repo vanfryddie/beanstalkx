@@ -105,6 +105,22 @@ Request-scoped connection reuse (`begin_request_scope` /
 `end_request_scope`) makes `close()` a no-op inside a request so a page
 that calls a hundred helpers opens one connection.
 
+**The web workers are threaded** (Procfile: 2 gthread workers × 8
+threads, recycled every ~2,000 requests). Three sync workers were all
+held by requests waiting on the model, the load balancer's health check
+went unanswered, and the instance was marked unhealthy and replaced; a
+prepared-data cache of seven ~120 MB entries per worker ran the 2 GB
+instance out of memory (3 Dec, 502s). So:
+- Shared state must be thread-safe. The site and the request scope are
+  per-thread already; `_XT_PREP_CACHE` is a locked LRU of
+  `XT_PREP_CACHE_SIZE` (3); `_shift_code_index` swaps one tuple. A new
+  module-level cache needs the same care.
+- The Postgres pool is `PG_POOL_MAX` (16) per process: each thread
+  holds one connection for its whole request, a request waiting on the
+  model included, and the pool refuses rather than waits.
+- `perf/test_request_scope.py` runs eight threads through the model tab
+  and races the shift index.
+
 **No request may run past sixty seconds.** The load balancer and nginx
 both give up there, whatever gunicorn's 120 allows; the work is cut off
 half done (1 Dec: the AI round, and the rename save).

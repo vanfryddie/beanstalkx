@@ -147,13 +147,22 @@ if USE_POSTGRES:
     # so a genuine outage fails fast rather than hanging the worker.
     _pg_pool = None
     _pg_pool_lock = threading.Lock()
+    # Per worker process: 8 request threads and room for background work.
+    # Two processes take at most 32 of RDS's connections.
+    PG_POOL_MAX = 16
 
     def _get_pg_pool():
         global _pg_pool
         if _pg_pool is None:
             with _pg_pool_lock:
                 if _pg_pool is None:
-                    _pg_pool = psycopg2.pool.ThreadedConnectionPool(1, 10, _pg_dsn(), connect_timeout=5)
+                    # Sized for the threaded web workers (Procfile): each
+                    # thread holds one connection for its whole request
+                    # (request scope), a request waiting on the model
+                    # included, and the background re-attribution checks
+                    # one out per statement. The pool refuses rather than
+                    # waits when empty, so it must cover them all.
+                    _pg_pool = psycopg2.pool.ThreadedConnectionPool(1, PG_POOL_MAX, _pg_dsn(), connect_timeout=5)
         return _pg_pool
 
 # Tables whose primary key is a SERIAL/AUTOINCREMENT 'id' column — only
@@ -4584,7 +4593,7 @@ def seen_shift_codes():
     return counts
 
 
-_SHIFT_INDEX = [None, {}]
+_SHIFT_INDEX = (None, {})
 
 
 def _shift_code_index(codes):
@@ -4592,10 +4601,17 @@ def _shift_code_index(codes):
     It was rebuilt on every call, and a page asks for every code on every
     day of a period: a hundred codes over a quarter is nine thousand dict
     builds of a hundred entries each. The list itself is kept, not its
-    id, so a new list at a reused address cannot read an old index."""
-    if _SHIFT_INDEX[0] is not codes:
-        _SHIFT_INDEX[0], _SHIFT_INDEX[1] = codes, {c["code"]: c for c in codes}
-    return _SHIFT_INDEX[1]
+    id, so a new list at a reused address cannot read an old index. The
+    list and its index are swapped in as one tuple: the web workers are
+    threaded, and set in two steps another thread could read one list's
+    index against another list."""
+    global _SHIFT_INDEX
+    cached_codes, cached_index = _SHIFT_INDEX
+    if cached_codes is codes:
+        return cached_index
+    index = {c["code"]: c for c in codes}
+    _SHIFT_INDEX = (codes, index)
+    return index
 
 
 def shift_code_day(code, day, codes=None):
