@@ -11535,8 +11535,12 @@ def fclm_stream_names():
     rows stored without a function id. A name the map gives to two
     processes under one path matches neither: a guess there would put
     hours under the wrong process everywhere they are read."""
+    return _fclm_stream_names_from(get_fclm_streams())
+
+
+def _fclm_stream_names_from(rows):
     seen, anywhere = {}, {}
-    for r in get_fclm_streams():
+    for r in rows:
         name = (r.get("function_name") or "").strip().lower()
         if not name:
             continue
@@ -11839,12 +11843,19 @@ def fclm_capacity_streams(since=None):
         "SELECT period, shift, process_id, function_id, MAX(function_name) AS function_name, SUM(units) AS units "
         "FROM fclm_stream_rows WHERE span = 'day'" + (" AND period >= ?" if since else "")
         + " GROUP BY period, shift, process_id, function_id", params).fetchall()
-    names = {}
-    for r in conn.execute("SELECT process_id, process_name FROM fclm_streams "
-                          "WHERE process_name IS NOT NULL ORDER BY process_id").fetchall():
-        names.setdefault(r["process_id"], r["process_name"])
     conn.close()
-    streams, by_name = fclm_stream_map(), fclm_stream_names()
+    if not rows:
+        return []
+    # The map as stored, read without get_fclm_streams(): that seeds an
+    # empty map and renames processes across the site, which a page load
+    # must never set off (a fresh site's model tab renamed its standards).
+    stored = get_fclm_streams_raw()
+    names = {}
+    for r in sorted(stored, key=lambda r: str(r["process_id"])):
+        if r.get("process_name"):
+            names.setdefault(r["process_id"], r["process_name"])
+    streams = {(r["process_id"], r["function_id"]): r["process"] for r in stored}
+    by_name = _fclm_stream_names_from(stored)
     out = []
     for r in rows:
         process, how = _fclm_process_for(r["process_id"], r["function_id"], r["function_name"], streams, by_name)

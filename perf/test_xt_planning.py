@@ -1444,6 +1444,16 @@ try:
     check("stored FCLM rows give each stream's units a shift, its FCLM process and its LDIS process",
           len(got) == 1 and got[0]["units"] == 1000 and got[0]["process"] == "Zz Job"
           and got[0]["function_name"] == "Zz Scan", got)
+    _seeding = []
+    _real_streams = db.get_fclm_streams
+    db.get_fclm_streams = lambda: _seeding.append(1) or _real_streams()
+    try:
+        db.fclm_capacity_streams(since="2031-01-01")
+    finally:
+        db.get_fclm_streams = _real_streams
+    # get_fclm_streams() seeds an empty map and renames processes across
+    # the site; through the capacity read, a fresh site's model tab did.
+    check("reading the streams for capacity never seeds the map or renames processes", not _seeding)
     loaded = db.load_planning_data(since="2031-01-01", capacity={"lines": STOW_LINE, "share": 85})
     check("and the planning data carries them when capacity is set, and not otherwise",
           loaded["capacity"]["lines"] == STOW_LINE and any(r["process"] == "Zz Job" for r in loaded["capacity"]["streams"])
