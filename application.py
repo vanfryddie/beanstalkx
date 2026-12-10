@@ -19,6 +19,7 @@ import db
 import oidc_auth
 import tickety_client
 import bedrock_client
+import ops_plan
 import xt_planning
 import xt_labour
 import xt_processes
@@ -5423,7 +5424,8 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
     capacity = {"lines": settings["capacity"], "share": settings["capacity_share"]}
     key = (db.get_current_site(), bool(sample), weeks, newest, date.today().isoformat(),
            hash(fingerprint), shift_hours, context, fclm_point, combine_sm,
-           repr((settings["capacity_text"], settings["capacity_share"])))
+           repr((settings["capacity_text"], settings["capacity_share"])),
+           None if sample else db.ops_plan_mark())
     entry = _XT_PREP_CACHE.get(key)
     if entry is None:
         if sample:
@@ -5448,6 +5450,30 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
         entry = _XT_PREP_CACHE.put(key, (xt_planning.Prepared(data, window_weeks=weeks, shift_hours=shift_hours),
                                          {"evaluations": {}}))
     return entry
+
+
+def _xt_plan_table(prep, settings):
+    """The uploaded weekly plan's days ahead, department by department:
+    the rows of the plan outlook table, or None where no plan is loaded."""
+    outlook = xt_planning.plan_outlook(prep, settings)
+    if not outlook:
+        return None
+    rows = []
+    for o in outlook.values():
+        methods = [f for f in o["processes"].values()]
+        tested = [f for f in methods if f["plan_error"] is not None]
+        rows.append({k: o[k] for k in ("department", "shift", "available", "short_days", "short_high",
+                                       "spare_quiet", "first_day", "last_day")}
+                    | {"days": len(o["days"]), "busiest": o["busiest"],
+                       "capped_days": sum(1 for x in o["days"] if x["capped"]),
+                       "processes": sorted(o["processes"]),
+                       "method": ("plan" if all(f["method"] == "plan" for f in methods) else
+                                  "history" if all(f["method"] == "history" for f in methods) else "mixed"),
+                       "plan_error": (round(sum(f["plan_error"] for f in tested) / len(tested), 3) if tested else None),
+                       "history_error": (round(sum(f["history_error"] for f in tested) / len(tested), 3)
+                                         if tested else None)})
+    rows.sort(key=lambda r: (r["department"].lower(), xt_planning.SHIFTS.index(r["shift"])))
+    return {"rows": rows, "weeks": prep.plan.get("weeks") or []}
 
 
 def _xt_pct_note(cell):
@@ -5614,6 +5640,7 @@ def build_standards_view(scenario="general", include_history=False):
     view["balance"] = sorted(({k: v for k, v in b.items() if not k.startswith("_")}
                               for b in xt_planning.labour_balance(prep, settings).values()),
                              key=lambda b: (b["department"].lower(), xt_planning.SHIFTS.index(b["shift"])))
+    view["plan_outlook"] = _xt_plan_table(prep, settings)
     # A policy naming a process or department the data does not have is
     # doing nothing; the configuration says so instead of letting it pass.
     view["unmatched_policies"] = xt_planning.unmatched_policies(prep, settings["policies"])
@@ -5738,7 +5765,10 @@ LABOUR_STRATEGY = (
     "assumption your pick rests on. Where the data cannot settle it (\"data_needed\": in peak, shifts that missed "
     "plan may have been capped by the building, CPT or volume that did not arrive, not by labour), say which data "
     "would. Shifts the machines capped (\"shifts_capped_by_machines\": the pack lines ran at their maximum) were "
-    "already met: more people would not have moved more through them.")
+    "already met: more people would not have moved more through them. Where a weekly operations plan is uploaded "
+    "(\"weekly_plan_ahead\"), it is the volume coming: size the pool for its busy days the same way (pool), trust "
+    "it as far as its record says (plan_error against history_error over weeks_tested; with none tested, say the "
+    "forecast is untested), and never count volume above the machines' capacity as needing people.")
 
 
 XT_LABOUR_PROMPT = """Review one fulfilment-centre cross-training standard. Select one of
@@ -5864,6 +5894,7 @@ def _xt_target_workspace(scenario, args):
         # busy-day shortfall against who SSPOT rostered, what its sources
         # had spare on those days, and whether the target is overcapacity.
         balance = xt_planning.labour_balance(prep, settings)
+        outlook = xt_planning.plan_outlook(prep, settings)
         for group in groups.values():
             for p in group:
                 peers = {d for other in group if other["path_id"] != p["path_id"] for d in other["source_keys"]}
@@ -5874,6 +5905,13 @@ def _xt_target_workspace(scenario, args):
                                                    int(p["target"] * 0.1))
                 evidence["balance"] = bal
                 evidence["balance_lines"] = xt_planning.balance_lines(bal, {"target": p["target"]})
+                # The uploaded weekly plan, the same arithmetic on the days
+                # ahead instead of the past ones.
+                pc = xt_planning.plan_for_cell(prep, outlook, balance, p["process_key"], p["shift"],
+                                               [d for d in p["source_keys"] if d != owner], p["target"],
+                                               int(p["target"] * 0.1)) if outlook else None
+                evidence["plan"] = pc
+                evidence["plan_lines"] = xt_planning.plan_lines(pc, {"target": p["target"]})
                 for option in evidence["options"]:
                     option["label"], option["tone"] = XT_TARGET_ACTIONS[option["key"]]
                 p.update(evidence=evidence, recommendation=evidence["options"][0])
@@ -5881,7 +5919,7 @@ def _xt_target_workspace(scenario, args):
         # the strategy is argued from it, not from one path at a time.
         table = sorted(({k: v for k, v in b.items() if not k.startswith("_")} for b in balance.values()),
                        key=lambda b: (b["department"].lower(), xt_planning.SHIFTS.index(b["shift"])))
-        cached = memo["standard_targets"] = (cache_key, list(rows.values()), table)
+        cached = memo["standard_targets"] = (cache_key, list(rows.values()), table, _xt_plan_table(prep, settings))
     rows = cached[1]
     direction = args.get("xt_direction")
     direction = direction if direction in ("ib", "ob") else ""
@@ -5900,6 +5938,7 @@ def _xt_target_workspace(scenario, args):
         selected = min(choices, key=lambda p: (risk[p["recommendation"]["key"]], p["delta"]))
     return {"rows": visible, "selected": selected, "shifts": shifts, "direction": direction,
             "shift": shift, "search": search, "sample": sample, "weeks": weeks, "balance": cached[2],
+            "plan_outlook": cached[3],
             "windows": sorted(set(XT_EVAL_WINDOWS) | {weeks}), "scenario": scenario,
             "start": prep.window_start, "end": (date.fromisoformat(prep.window_end) - timedelta(days=1)).isoformat(),
             "settings": settings, "model": bedrock_client.enabled(),
@@ -6675,6 +6714,10 @@ def _xt_predict_payload(view):
             # The receiving team's volume swing against who SSPOT had rostered,
             # its veteran share, and the pool its busy days call for.
             "labour_balance": c.get("balance"),
+            # The uploaded weekly plan's days ahead: the receiving team's
+            # shortfall on them, the pool that covers it, and how well
+            # plans have called this process before.
+            "weekly_plan_ahead": c.get("plan"),
         }
     return context, items
 
@@ -7585,6 +7628,70 @@ def _xt_template_rows(kind):
         rows = [[r["work_date"], r["shift"], r["employee_login"], r["process"], "", r["units"], r["hours"]]
                 for r in data["associate_day"] if r["work_date"] == last]
     return header, rows
+
+
+# A plan print is a few hundred kilobytes; anything far larger is not one.
+OPS_PLAN_MAX_BYTES = 15 * 1024 * 1024
+
+
+@application.route("/ld-management/cross-training/ops-plan/upload", methods=["POST"])
+def xt_ops_plan_upload():
+    """Load weekly operations plans (GalaxyBI "Online Print File EU"
+    PDFs), several at once: a site can upload the plans of earlier weeks
+    too, and the more weeks there are, the better the forecast is tested.
+    Each file is read on its own; one that fails is named and the rest
+    still load. A plan for a week already stored replaces it."""
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if _effective_role() not in ADMIN_TIER_ROLES:
+        return _deny("Uploading data is an L&D/Trainer function — you don't have access to it.")
+    back = redirect(url_for("ld_settings", tab="data") + "#ops-plans")
+    files = [f for f in request.files.getlist("file") if f and f.filename]
+    if not files:
+        flash("Choose one or more plan PDFs first.", "warning")
+        return back
+    loaded, failed, notes = [], [], []
+    for f in files[:60]:
+        data = f.read(OPS_PLAN_MAX_BYTES + 1)
+        if len(data) > OPS_PLAN_MAX_BYTES:
+            failed.append(f"{f.filename} (larger than a plan print)")
+            continue
+        try:
+            parsed = ops_plan.parse_plan_pdf(data)
+        except ops_plan.PlanError as exc:
+            failed.append(f"{f.filename} ({exc})")
+            continue
+        result = db.store_ops_plan(parsed, f.filename, uploaded_by=login_id)
+        loaded.append(f"{parsed.get('report_name') or f.filename}: week of {result['plan_week']}, "
+                      f"{result['rows']:,} figures" + (", replacing the plan stored for it" if result["replaced"] else ""))
+        if result["other_site"]:
+            notes.append(f"{f.filename} is a plan for {result['other_site']}, not {db.get_current_site()}")
+    _XT_PREP_CACHE.clear()
+    message = ""
+    if loaded:
+        message = "Weekly plan loaded — " + "; ".join(loaded) + "."
+    if failed:
+        message += (" " if message else "") + "Not loaded: " + "; ".join(failed) + "."
+    if notes:
+        message += " Loaded anyway, check: " + "; ".join(notes) + "."
+    flash(message, "success" if loaded and not failed and not notes else "warning" if loaded else "danger")
+    return back
+
+
+@application.route("/ld-management/cross-training/ops-plan/delete", methods=["POST"])
+def xt_ops_plan_delete():
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if _effective_role() not in ADMIN_TIER_ROLES:
+        return _deny("Uploading data is an L&D/Trainer function — you don't have access to it.")
+    week = (request.form.get("plan_week") or "").strip()
+    if week in {p["plan_week"] for p in db.list_ops_plans()}:
+        db.delete_ops_plan(week)
+        _XT_PREP_CACHE.clear()
+        flash(f"The plan for the week of {week} was removed.", "success")
+    return redirect(url_for("ld_settings", tab="data") + "#ops-plans")
 
 
 @application.route("/ld-management/cross-training/planning-data/template/<kind>.csv")
@@ -10268,6 +10375,7 @@ def ld_settings():
         freshness=db.data_freshness(),
         xt_freshness=db.xt_hours_freshness(),
         planning_status=db.planning_data_status() if tab == "data" else None,
+        ops_plans=db.list_ops_plans() if tab == "data" else [],
         fclm_status=db.fclm_sync_status() if tab == "data" else None,
         fclm_streams=db.get_fclm_streams() if tab == "data" else [],
         fclm_rename=db.sql_rename_status() if tab == "data" else None,

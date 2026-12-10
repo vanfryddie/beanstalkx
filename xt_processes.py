@@ -85,4 +85,15 @@ def roll_up_sm_history(data):
                 # the SM streams count toward Pack Singles like their hours.
                 capacity=dict(data["capacity"], streams=[
                     dict(r, process=standard_process(r.get("process"))) for r in data["capacity"].get("streams") or ()])
-                if data.get("capacity") else None)
+                if data.get("capacity") else None,
+                # The weekly plan's paths: the SM jobs' FCLM paths are Pack
+                # Singles' too.
+                plan=dict(data["plan"], paths=_roll_up_paths(data["plan"].get("paths") or {}))
+                if data.get("plan") else None)
+
+
+def _roll_up_paths(paths):
+    out = {}
+    for process, names in paths.items():
+        out.setdefault(standard_process(process), set()).update(names)
+    return {p: sorted(v) for p, v in out.items()}

@@ -9,3 +9,4 @@ awscrt
 # TicketyPythonSdk is NOT on public PyPI — it's an Amazon-internal Brazil
 # package. Add it via your Brazil Config/internal build step, not here;
 # this file only covers the public-PyPI half of the dependency (awscrt).
+pypdf==6.17.0

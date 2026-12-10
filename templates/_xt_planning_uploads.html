@@ -38,4 +38,41 @@
     </div>
     {% endfor %}
   </div>
+  <div class="xp-list" id="ops-plans">
+    <div class="xp-row">
+      <div class="xp-what">
+        <strong>Weekly operations plan</strong> <span class="xi-dim">GalaxyBI · Online Print File EU (PDF)</span>
+        <span class="xp-source">Not FCLM</span>
+        <span>Each department's planned units a weekday, this week and the six after, and the rate it plans every
+          process path at. The Cross Learning Model learns each process's share of it, tests that against the
+          weeks already past, and sizes the coming weeks' cross-training from it. Upload this week's, and earlier
+          weeks' too: several files at once. A plan for a week already loaded replaces it. <em>Per week.</em></span>
+        <span class="xp-state {{ 'is-loaded' if ops_plans else 'is-missing' }}">
+          {% if ops_plans %}{{ ops_plans | length }} week{{ '' if ops_plans | length == 1 else 's' }}, {{ ops_plans[-1].plan_week }} to {{ ops_plans[0].plan_week }}{% else %}Not loaded yet{% endif %}
+        </span>
+      </div>
+      <form class="xp-form" method="POST" action="{{ url_for('xt_ops_plan_upload') }}" enctype="multipart/form-data">
+        <input type="file" name="file" accept=".pdf" multiple required aria-label="Weekly plan PDFs">
+        <button class="btn btn-gold btn-sm" type="submit">Upload</button>
+      </form>
+    </div>
+    {% if ops_plans %}
+    <div class="dash-table-scroll">
+      <table class="xm-table">
+        <thead><tr><th scope="col">Week of</th><th scope="col">Report</th><th scope="col">Printed</th>
+          <th scope="col">Site</th><th scope="col" class="num">Figures</th><th scope="col">Uploaded</th><th scope="col"></th></tr></thead>
+        <tbody>
+          {% for p in ops_plans %}
+          <tr><th scope="row">{{ p.plan_week }}</th><td>{{ p.report_name or p.file_name }}</td><td>{{ p.report_date or '—' }}</td>
+            <td>{{ p.site or '—' }}</td><td class="num">{{ '{:,}'.format(p.row_count or 0) }}</td>
+            <td>{{ (p.uploaded_at or '')[:10] }}{% if p.uploaded_by %} · {{ p.uploaded_by }}{% endif %}</td>
+            <td><form method="POST" action="{{ url_for('xt_ops_plan_delete') }}">
+              <input type="hidden" name="plan_week" value="{{ p.plan_week }}">
+              <button class="btn btn-ghost btn-sm" type="submit">Remove</button></form></td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
 </div>

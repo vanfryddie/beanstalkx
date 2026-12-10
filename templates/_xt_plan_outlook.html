@@ -1,0 +1,39 @@
+{#- The uploaded weekly operations plans, read forward: each department's
+    forecast units on the days ahead (its processes' learnt share of the
+    plan's units, or past weekdays where those called it better), capped
+    at the machines, the people that needs at its veterans' pace against
+    those it usually has, and how well each way predicted the weeks
+    already past. All from xt_planning.plan_outlook. -#}
+{% if v.plan_outlook %}
+<details class="xs-card xs-balance" id="xs-plan-outlook">
+  <summary><h3>Weekly plan ahead</h3>
+    <span class="xs-sub">The uploaded plans' coming days, in people a shift, against who each team usually has.</span></summary>
+  <p class="xs-sub">Plans uploaded for {{ v.plan_outlook.weeks | length }} week{{ '' if v.plan_outlook.weeks | length == 1 else 's' }}
+    (from {{ v.plan_outlook.weeks[0] }}). A process's units are its learnt share of its department's planned units
+    for that weekday, or its usual weekday where that predicted past weeks better; error is how far each way was off
+    on uploaded weeks already past, each predicted from the others. Units above the machines' capacity need no
+    people and are not counted. Upload earlier weeks' plans on
+    <a href="{{ url_for('ld_settings', tab='data') }}#ops-plans">Data Upload</a> to test the forecast.</p>
+  <div class="dash-table-scroll">
+    <table class="xm-table xs-balance-table">
+      <thead><tr><th scope="col">Department</th><th scope="col">Shift</th><th scope="col">Days</th>
+        <th scope="col">Busiest</th><th scope="col" class="num">Needed then</th><th scope="col" class="num">Usually there</th>
+        <th scope="col" class="num">Short shifts</th><th scope="col" class="num">Short by, at most</th>
+        <th scope="col" class="num">Spare, at most</th><th scope="col">Forecast from</th>
+        <th scope="col" class="num">Error · plan / history</th></tr></thead>
+      <tbody>
+        {% for r in v.plan_outlook.rows %}
+        <tr><th scope="row">{{ r.department }}</th><td>{{ r.shift | capitalize }}</td>
+          <td>{{ r.first_day }} to {{ r.last_day }}</td>
+          <td>{{ r.busiest.day }} · {{ '{:,}'.format(r.busiest.units) }} units</td>
+          <td class="num">{{ r.busiest.needed }}</td><td class="num">{{ r.available }}</td>
+          <td class="num">{{ r.short_days }} of {{ r.days }}</td>
+          <td class="num">{{ r.short_high }}</td><td class="num">{{ r.spare_quiet if r.spare_quiet > 0 else 0 }}</td>
+          <td>{{ {'plan': 'the plan', 'history': 'past weekdays', 'mixed': 'both'}[r.method] }}{% if r.capped_days %} · capped {{ r.capped_days }}{% endif %}</td>
+          <td class="num">{% if r.plan_error is not none %}{{ (r.plan_error * 100) | round | int }}% / {{ (r.history_error * 100) | round | int }}%{% else %}untested{% endif %}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% endif %}

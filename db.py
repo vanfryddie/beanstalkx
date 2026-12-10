@@ -2614,6 +2614,27 @@ def init_db():
             work_date TEXT PRIMARY KEY,
             items TEXT
         );
+        CREATE TABLE IF NOT EXISTS ops_plans (
+            plan_week TEXT PRIMARY KEY,
+            report_name TEXT,
+            report_date TEXT,
+            site TEXT,
+            file_name TEXT,
+            sections TEXT,
+            row_count INTEGER,
+            uploaded_by TEXT,
+            uploaded_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS ops_plan_rows (
+            plan_week TEXT NOT NULL,
+            section TEXT NOT NULL,
+            item TEXT NOT NULL,
+            week_start TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            value REAL,
+            seq INTEGER,
+            PRIMARY KEY (plan_week, section, item, week_start, kind)
+        );
         """
     )
         # Safe migrations for columns added after the tables above first
@@ -11798,6 +11819,94 @@ def planning_data_status():
     return status
 
 
+def store_ops_plan(parsed, file_name, uploaded_by=None):
+    """Keep one weekly plan (ops_plan.parse_plan_pdf's rows), replacing any
+    plan already stored for the same week: a plan printed again is the
+    newer word on that week. Plans for other weeks are kept, so earlier
+    weeks can be uploaded in any order. Says whether the print names a
+    different site, which is loaded all the same (a site's code in
+    GalaxyBI need not be its code here) but reported."""
+    week = parsed["plan_week"]
+    conn = get_db()
+    replaced = conn.execute("SELECT COUNT(*) AS n FROM ops_plans WHERE plan_week = ?", (week,)).fetchone()["n"]
+    conn.execute("DELETE FROM ops_plan_rows WHERE plan_week = ?", (week,))
+    conn.execute("DELETE FROM ops_plans WHERE plan_week = ?", (week,))
+    conn.execute(
+        "INSERT INTO ops_plans (plan_week, report_name, report_date, site, file_name, sections, row_count, "
+        "uploaded_by, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (week, parsed.get("report_name"), parsed.get("report_date"), parsed.get("site"), file_name,
+         json.dumps(parsed.get("sections") or []), len(parsed["rows"]), uploaded_by, _now()))
+    _insert_rows(conn, "ops_plan_rows", ("plan_week", "section", "item", "week_start", "kind", "value", "seq"),
+                 [(week, r["section"], r["item"], r["week_start"], r["kind"], r["value"], i)
+                  for i, r in enumerate(parsed["rows"])])
+    conn.commit()
+    conn.close()
+    site = (parsed.get("site") or "").strip()
+    return {"plan_week": week, "rows": len(parsed["rows"]), "replaced": bool(replaced),
+            "other_site": site if site and site.upper() != get_current_site().upper() else None}
+
+
+def ops_plan_mark():
+    """Changes whenever a plan is uploaded or removed: part of the
+    prepared-data key, so every worker sees a new plan."""
+    conn = get_db()
+    row = conn.execute("SELECT COUNT(*) AS n, MAX(uploaded_at) AS ts FROM ops_plans").fetchone()
+    conn.close()
+    return (row["n"], row["ts"])
+
+
+def list_ops_plans():
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT plan_week, report_name, report_date, site, file_name, row_count, uploaded_by, uploaded_at "
+        "FROM ops_plans ORDER BY plan_week DESC").fetchall()]
+    conn.close()
+    return rows
+
+
+def delete_ops_plan(plan_week):
+    conn = get_db()
+    conn.execute("DELETE FROM ops_plan_rows WHERE plan_week = ?", (plan_week,))
+    conn.execute("DELETE FROM ops_plans WHERE plan_week = ?", (plan_week,))
+    conn.commit()
+    conn.close()
+
+
+# The plan sections the replay reads. The rest (headcount flow, backlog,
+# flow percentages…) are stored for the record but not loaded per page.
+OPS_PLAN_SECTIONS = ("IB HQ", "OB HQ", "DA HQ", "VRET HQ", "CRET HQ", "Undiluted Rates by Path")
+
+
+def ops_plan_inputs():
+    """The stored plans as the replay reads them (ops_plan.plan_inputs),
+    with which FCLM process paths each LDIS process is made of, from the
+    stream map as stored — read raw, since get_fclm_streams() seeds and
+    renames and a page load must never set that off."""
+    import ops_plan
+    conn = get_db()
+    plans = {r["plan_week"]: {"plan_week": r["plan_week"], "rows": []}
+             for r in conn.execute("SELECT plan_week FROM ops_plans").fetchall()}
+    if not plans:
+        conn.close()
+        return None
+    marks = ",".join("?" * len(OPS_PLAN_SECTIONS))
+    # In page order: a rate path's department is read from where it is
+    # printed (ops_plan.path_sides).
+    rows = conn.execute(f"SELECT plan_week, section, item, week_start, kind, value FROM ops_plan_rows "
+                        f"WHERE section IN ({marks}) ORDER BY plan_week, seq", OPS_PLAN_SECTIONS).fetchall()
+    conn.close()
+    for r in rows:
+        if r["plan_week"] in plans:
+            plans[r["plan_week"]]["rows"].append(dict(r))
+    out = ops_plan.plan_inputs(list(plans.values()))
+    paths = {}
+    for s in get_fclm_streams_raw():
+        if s.get("process") and s.get("process_name"):
+            paths.setdefault(s["process"], set()).add(s["process_name"])
+    out["paths"] = {p: sorted(v) for p, v in paths.items()}
+    return out
+
+
 def load_planning_data(since=None, capacity=None):
     """Everything the standards evaluation reads, as plain rows. The
     evaluation itself (xt_planning.py) is pure arithmetic over these, so
@@ -11829,7 +11938,8 @@ def load_planning_data(since=None, capacity=None):
             "process_day": process_day, "associate_day": associate_day, "lend_rules": get_lend_rules(),
             "owner_overrides": owners if isinstance(owners, dict) else {},
             "capacity": (dict(capacity, streams=fclm_capacity_streams(since))
-                         if capacity and capacity.get("lines") else None)}
+                         if capacity and capacity.get("lines") else None),
+            "plan": ops_plan_inputs()}
 
 
 def fclm_capacity_streams(since=None):

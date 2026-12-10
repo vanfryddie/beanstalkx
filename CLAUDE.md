@@ -536,6 +536,52 @@ cleared and must stay cleared.
   only when it trains fewer people, or as many for a clearly smaller
   target.
 
+## Weekly operations plan
+
+GalaxyBI's weekly plan print ("Online Print File EU", PDF; SCN2's wk49,
+10 Dec) is uploaded on Data Upload, several weeks at once
+(`/cross-training/ops-plan/upload`).
+- `ops_plan.py` reads it with pypdf (pure, no Flask or database). Every
+  page is one grid: a title, week-start dates, an optional Actual/Forecast
+  row, then rows of a label and one figure a column. Continuation pages
+  repeat neither, so a section never seen before is still stored.
+  - Weekday rows hang under the group named on their first line
+    (`Assignments / MONDAY`), matched longest key first: "Delta vs. Prior
+    S&OP" also ends in "Prior S&OP".
+  - Rate columns are `actual` when their week had ended by the print date,
+    `avg` where a date repeats, else `plan`. Pages without that row are all
+    `plan`.
+  - `plan_week` is the first week of the first all-plan section.
+- Stored per week (`ops_plans`, `ops_plan_rows`, natural keys, `seq` keeps
+  page order). A print for a stored week replaces it; a print naming
+  another site loads and says so.
+- `choose()`: a week's figure comes from the latest plan made on or before
+  it, never from a later one that had seen it.
+- A path's department is where the rate pages print it (above "IB Total"
+  is IB, and so on). Plan and FCLM names meet on `path_key`: per-word
+  plurals dropped, plus `PATH_ALIASES` (Chuting = Pack Chuting).
+- **The forecast** (`xt_planning.plan_forecast` / `plan_outlook` /
+  `plan_for_cell`):
+  - A process's units are its learnt share of its department's planned
+    Assignments, per weekday. The share carries both the flow split and
+    the plan's habitual bias.
+  - Leave-one-week-out over uploaded weeks tests that against past
+    weekdays alone, and the forecast uses whichever was closer. With one
+    past week it is untested and says so.
+  - Capped at the machines' capacity: volume a line cannot take needs
+    no people.
+  - People needed at the veterans' pace, against the team's usual people
+    there (`labour_balance`).
+  - The pool is the plan's busiest shortfall over the sources'
+    availability, as in `balance_for_cell`. Targets above or below it are
+    stated.
+  - It goes to the evidence, the workspace ("Weekly plan ahead"), the
+    `_xt_plan_outlook.html` table and LDOC's payload (`weekly_plan_ahead`).
+- Only the sections in `db.OPS_PLAN_SECTIONS` are loaded per page. The
+  prepared-data key carries `ops_plan_mark()`.
+- `perf/test_ops_plan.py` prints its own PDFs. `LDIS_PLAN_PDF` points it
+  at a real print, which is never committed.
+
 ## Feedback and learning
 
 Nothing trains the language model. Feedback on a recommendation ("Your
