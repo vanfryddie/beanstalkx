@@ -855,7 +855,39 @@ def evaluate_cell(prep, process, shift, current_target, sources, settings, scena
         verdict = "keep"
     season = protected_season_near(scenario["start"] if scenario else prep.today, settings.get("seasons"),
                                    settings.get("protect_weeks", 8)) if settings.get("seasons") else None
-    if verdict == "decrease" and season:
+    # Judged inside the protected season on its own shifts, the season is
+    # the proof rather than the risk: peak shipped with this many trained
+    # (10 Dec: SCN2 shipped peak at full capacity 14 short of 30 on SNS,
+    # and every target stayed, held). Lowering a target to the people
+    # trained now drops nobody's training; it stops training for a gap
+    # that cost nothing. Only a cut below them waits for the season.
+    proven = (season is not None and scenario is None and keep_day is not None
+              and season_on(prep.today, settings.get("seasons")) is season)
+    if proven and days:
+        cell["season_shifts"] = len(days)
+        cell["season_met"] = sum(1 for d in days if not d["missed"])
+        # Shifts that missed plan inside the season read as too few people,
+        # but at peak the limit is as often the building: capacity, CPT,
+        # volume that never arrived. Nothing LDIS holds tells those apart,
+        # so the evidence says what would (10 Dec).
+        if cell["season_met"] * 2 < len(days):
+            cell["data_needed"] = (
+                f"{season['name']} shifts met plan on {cell['season_met']} of {len(days)}. The replay reads the "
+                f"misses as too few people; if the building, CPT or volume that did not arrive set the limit "
+                f"instead, the plan overstates the work and so does the target. To tell them apart LDIS needs "
+                f"the most {cell['process']} could ship on {'an' if shift[:1] in 'aeiou' else 'a'} {shift} shift in {season['name']} (capacity, units "
+                f"a shift), or which days were capped.")
+    if verdict == "decrease" and proven:
+        floor = max(best, cell["trained_now"])
+        if floor < current_target - band:
+            if floor > best:
+                cell["held_from"] = best
+            cell["season"], cell["season_proven"] = season["name"], True
+            best = floor
+            cell["best"], cell["best_coverage"] = best, _coverage(days, best, weights)
+        else:
+            verdict = "keep"
+    elif verdict == "decrease" and season:
         # The replay would cut the pool; the season says it is about to be
         # needed, and rebuilding it after costs every head its training.
         cell["held_from"] = best
@@ -1237,6 +1269,15 @@ def evidence(cell):
     elif cell.get("disallowed"):
         lines.append(f"{', '.join(cell['disallowed'])} may not staff {cell['process']} by policy, "
                      f"so the standard's people from there count for nothing.")
+    if cell.get("season_proven"):
+        lines.append(f"{cell['season']} itself is the test: {cell.get('season_met')} of {cell.get('season_shifts')} "
+                     f"{cell['season']} shifts met plan with {cell['trained_now']} trained against a target of "
+                     f"{cell['target']}, and the replay needs {cell['new_target']}. Lowering it to "
+                     f"{cell['new_target']} untrains nobody and stops training for a gap that cost nothing"
+                     + (f"; after {cell['season']} the replay would go to {cell['held_from']}."
+                        if cell.get("held_from") is not None else "."))
+    if cell.get("data_needed"):
+        lines.append(cell["data_needed"])
     if cell["verdict"] == "hold":
         lines.append(f"The replay alone would cut this to {cell['held_from']}, but {cell['season']} is on or "
                      f"close: the pool is held, because rebuilding it costs {cell['train_hours']:g} hours a head.")

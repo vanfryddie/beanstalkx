@@ -495,10 +495,23 @@ cleared and must stay cleared.
   in the data are listed under the form.
 - **Seasons**: Peak `11-20 to 01-03 protect`. Judged inside a season,
   the replay uses only that season's days; outside, it leaves season days
-  out. With under a week of such dates it mixes and says so. While a
-  protected season is on, or within `protect_weeks` (8) of starting, a
-  `decrease` becomes `hold`: a pool cut before peak costs every head its
-  training to rebuild.
+  out. With under a week of such dates it mixes and says so. Within
+  `protect_weeks` (8) of a protected season, a `decrease` becomes
+  `hold`: a pool cut before peak costs every head its training to
+  rebuild.
+  - **Inside the season, judged on its own shifts, the season is the
+    test** (10 Dec: SCN2 shipped peak at full capacity with SNS 14
+    trained against 30, and every target stayed, held). A decrease
+    stands, to no fewer than the people trained now (`season_proven`);
+    that untrains nobody and stops training for a gap that cost
+    nothing. The workspace applies the same rule.
+  - Peak shifts that mostly missed plan read as too few people, but the
+    building, CPT or volume that never arrived caps them as often.
+    Nothing LDIS holds tells those apart, so the cell carries
+    `data_needed` (capacity per process and shift, or the capped days),
+    shown in the evidence, the workspace notes and LDOC's payload.
+  - LDOC is told to state the assumption its pick rests on and what data
+    would settle it.
 - **Training cost**: 40 h a person by default (`XT_DEFAULT_TRAIN_HOURS`;
   per-process hours override it). Each verdict carries `new_trainees`,
   counted per source on its share of the target against the people

@@ -746,10 +746,14 @@ check("without the policy the same standard is kept", ctx_cell(world(ship_n=10, 
 
 peak = {"seasons": [{"name": "Peak", "start": "11-20", "end": "01-03", "protect": True}], "protect_weeks": 8}
 c = ctx_cell(prep, 10, peak)
-check("in a protected season a cut becomes a hold", c["verdict"] == "hold" and c["held_from"] == 2
-      and c["season"] == "Peak", (c["verdict"], c.get("held_from")))
-check("and says why: rebuilding costs the training hours",
-      any("rebuilding it costs 40 hours a head" in x for x in c["evidence"]), c["evidence"])
+# Until 10 Dec a cut here became a hold. Judged on Peak's own shifts, all
+# met with 2 trained against 10, Peak is the proof the target is too high
+# (section 9d); the hold is for the weeks before it.
+check("in a protected season, judged on its own shifts that all met, the cut stands, to the people trained",
+      c["verdict"] == "decrease" and c["new_target"] == 2 == c["trained_now"] and c["season"] == "Peak",
+      (c["verdict"], c.get("new_target"), c["trained_now"]))
+check("and says why: peak itself is the test",
+      any("Peak itself is the test" in x for x in c["evidence"]), c["evidence"])
 check("judged on peak days only", c["season_note"] == "judged on Peak days only" and c["days"] == 10)
 c = ctx_cell(prep, 10, dict(peak, seasons=[dict(peak["seasons"][0], protect=False)]))
 check("an unprotected season still cuts", c["verdict"] == "decrease", c["verdict"])
@@ -1253,6 +1257,98 @@ check("a standard into a team that is never short is overcapacity, and the evide
 pick = X.check_prediction(off, dict(ev, balance=cell_b, target=8), {"action": "increase", "target": 15}, {"absence_pct": 0})
 check("and a model's pick above the busy-day pool is flagged as overcapacity",
       pick and any("overcapacity" in f for f in pick["flags"]), pick and pick["flags"])
+
+print("\n9d. Peak is the test, not the risk (10 Dec)")
+# SCN2 shipped peak at full capacity with SNS 14 trained against 30, and
+# every target stayed: inside the protected season a decrease became a
+# hold, so the page went on asking for 16 more people to be trained.
+
+
+def peak_world(trained=6, used=6, met=True, today=None, start=date(2026, 11, 20), days=20):
+    """Receive owns Stow with 16 veterans. Of Pack's 30, `trained` are
+    trained in Stow and `used` of them work it on every Peak shift; the
+    weeks before Peak, Receive's veterans do Stow alone. With `met` false,
+    the plan asks for 4,000 more a shift than was shipped."""
+    hours, roster, cal, pday, aday = [], [], [], [], []
+    for dept, proc, n in (("Receive", "Stow", 16), ("Pack", "Pack", 30)):
+        for i in range(n):
+            login = f"zpk_{dept.lower()}{i}"
+            roster.append({"employee_login": login, "shift_pattern": "CALL", "shift": "early"})
+            hours.append({"employee_login": login, "fclm_mapped": dept, "merged_function": proc,
+                          "trained_status": "Trained", "shift_pattern": "CALL", "shift": "early"})
+            if dept == "Pack" and i < trained:
+                hours.append({"employee_login": login, "fclm_mapped": dept, "merged_function": "Stow",
+                              "trained_status": "Trained", "shift_pattern": "CALL", "shift": "early"})
+    first = start - timedelta(days=35)
+    for k in range((start - first).days + days):
+        d = first + timedelta(days=k)
+        ds, inpeak = d.isoformat(), d >= start
+        cal.append({"shift_code": "CALL", "side": "IB", "shift": "early", "work_date": ds, "hours": 10.0, "pattern": "Day"})
+        stow = 16000 + 1000 * used if inpeak else 14000
+        pday.append({"work_date": ds, "shift": "early", "process": "Stow", "department": "Receive", "units": stow,
+                     "hours": stow / 100, "plan_units": stow if met else stow + 4000, "plan_rate": 100})
+        pday.append({"work_date": ds, "shift": "early", "process": "Pack", "department": "Pack",
+                     "units": 20000, "hours": 200, "plan_units": 20000, "plan_rate": 100})
+        for i in range(16):
+            busy = inpeak or i < 14
+            aday.append({"work_date": ds, "shift": "early", "employee_login": f"zpk_receive{i}",
+                         "process": "Stow" if busy else "Indirect", "units": 1000 if busy else 0, "hours": 10})
+        lent = used if inpeak else 0
+        for i in range(30):
+            proc = "Stow" if i < lent else ("Pack" if i < lent + 20 else "Indirect")
+            aday.append({"work_date": ds, "shift": "early", "employee_login": f"zpk_pack{i}", "process": proc,
+                         "units": 0 if proc == "Indirect" else 1000, "hours": 10})
+    return X.Prepared({"roster": roster, "hours": hours, "calendar": cal, "process_day": pday, "associate_day": aday},
+                      today=today or start + timedelta(days=days), window_weeks=8)
+
+
+PEAK = {"absence_pct": 0, "seasons": X.parse_seasons(X.DEFAULT_SEASONS)[0], "protect_weeks": 8}
+PEAK_PATH = [{"process": "Stow", "shift": "early", "target": 20, "source_departments": ["Pack"], "label": "Pack to Stow"}]
+
+
+def peak_cell(**kw):
+    return X.evaluate(peak_world(**kw), PEAK_PATH, PEAK)["cells"][("Stow", "early")]
+
+
+pc = peak_cell()
+check("peak shipped with 6 trained against 20: the replay lowers the target to 6, in the season",
+      pc["verdict"] == "decrease" and pc["new_target"] == 6 and pc["season_met"] == pc["season_shifts"] == 20,
+      {k: pc.get(k) for k in ("verdict", "new_target", "held_from", "season_met", "season_shifts")})
+check("and says peak itself is the test, and that the cut untrains nobody",
+      any("Peak itself is the test" in x and "untrains nobody" in x for x in pc["evidence"]), pc["evidence"][:6])
+pre = peak_cell(today=date(2026, 11, 10))
+check("before peak the pool is still held: the weeks ahead of a season keep the target",
+      pre["verdict"] == "hold" and pre["target"] == 20, {k: pre.get(k) for k in ("verdict", "held_from", "season")})
+check("and says why: rebuilding costs the training hours",
+      any("rebuilding it costs 40 hours a head" in x for x in pre["evidence"]), pre["evidence"])
+more = peak_cell(trained=12, used=6)
+check("in the season a cut never goes below the people trained now (12, though 6 were used)",
+      more["verdict"] == "decrease" and more["new_target"] == 12 and more["held_from"] == 6,
+      {k: more.get(k) for k in ("verdict", "new_target", "held_from")})
+check("and with the people trained close to the target, nothing moves",
+      peak_cell(trained=19, used=6)["verdict"] == "keep")
+miss = peak_cell(met=False)
+check("peak shifts that missed plan say what data would tell labour from the building's capacity",
+      miss.get("data_needed") and "capacity" in miss["data_needed"] and "0 of 20" in miss["data_needed"]
+      and miss["data_needed"] in miss["evidence"] and not pc.get("data_needed"), miss.get("data_needed"))
+from xt_targets import TargetReview
+WS = {"min_shifts": 8, "coverage_bar": .95, "train_hours": {}, "default_train_hours": 40,
+      "seasons": PEAK["seasons"], "protect_weeks": 8}
+WS_PATH = {"target": 20, "trained": 6, "headcount": 30, "source_keys": ["pack"], "process_key": "stow",
+           "qualification_key": "stow", "shift": "early", "sample": False}
+ws = TargetReview(peak_world(), WS, {}).evaluate_path(WS_PATH, set())
+check("the target workspace lowers it to 6 too, saying why",
+      ws["options"][0]["key"] == "decrease" and ws["options"][0]["target"] == 6
+      and "Peak itself is the test" in ws["options"][0]["reason"], [(o["key"], o["target"]) for o in ws["options"]])
+ws_pre = TargetReview(peak_world(today=date(2026, 11, 10)), WS, {}).evaluate_path(WS_PATH, set())
+check("and before peak the workspace keeps it", ws_pre["options"][0]["key"] in ("keep", "hold"),
+      [(o["key"], o["target"]) for o in ws_pre["options"]])
+ws_miss = TargetReview(peak_world(met=False), WS, {}).evaluate_path(WS_PATH, set())
+check("and names the missing capacity data when peak shifts missed plan",
+      any("capacity" in n for n in ws_miss.get("notes") or []), ws_miss.get("notes"))
+check("LDOC is told peak is the test, to state its assumption and say which data it needs",
+      all(t in application.CLM_LLM_SYSTEM_PREDICT for t in ("the season is the test", "State the assumption",
+                                                              "data_needed")))
 
 print("\n10. Questions that build the context")
 slow = world(vets=4, xt_units=500)

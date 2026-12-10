@@ -322,6 +322,15 @@ class TargetReview(xt_labour.Review):
                       source_share=round(share, 3) if share is not None else None, source_grade=rate_grade(share))
         need = minimum_target(1)
         record["need"] = need
+        # The same gap the replay names (10 Dec): inside the season most
+        # shifts missing plan read as too few people, but at peak the
+        # building, CPT or volume that never arrived caps them as often.
+        if (season is not None and season is protected and (season_basis or "").startswith("judged on")
+                and measured_count and hit_count * 2 < measured_count):
+            record.setdefault("notes", []).append(
+                f"{season['name']} shifts met plan on {hit_count} of {measured_count}. If the building, CPT or volume "
+                f"that did not arrive capped them rather than labour, the plan overstates the work: LDIS needs what "
+                f"this process could ship a shift in {season['name']} (capacity), or which days were capped.")
         options = [hold]
         if need is not None and need > target + band:
             reason = (f"The replay needs {need} qualified to cover the work on {round(bar * 100)}% of shifts; "
@@ -335,14 +344,26 @@ class TargetReview(xt_labour.Review):
         elif need is not None:
             buffered = planned_count < minimum
             stress = xt_labour.OBSERVED_VOLUME_BUFFER if buffered else 1
-            can_cut = owner_confirmed and not protected and (
+            # Inside the protected season, judged on its own shifts, the
+            # season is the proof (10 Dec): a cut to the people qualified
+            # now drops nobody, so only a cut below them waits (xt_planning
+            # applies the same rule).
+            proven = (protected is not None and season is protected
+                      and (season_basis or "").startswith("judged on"))
+            can_cut = owner_confirmed and (not protected or proven) and (
                 not buffered or (len(days) >= max(20, minimum * 2) and measured_count >= minimum
                                  and hit_count / measured_count >= bar))
             cut = minimum_target(stress) if can_cut and need < target - band else None
             reduced = max(cut, peak) if cut is not None else None
+            if reduced is not None and protected:
+                reduced = max(reduced, trained)
             if reduced is not None and reduced < target - band:
-                options.insert(0, option("decrease", reduced, "The smaller pool still clears the coverage threshold and retains the observed peak from this source.",
-                                         coverage(reduced, stress), stress))
+                why = ("The smaller pool still clears the coverage threshold and retains the observed peak from this source."
+                       if not protected else
+                       f"{protected['name']} itself is the test: its shifts met the work with {trained} qualified against "
+                       f"a target of {target}. Lowering it to {reduced} untrains nobody and stops training for a gap "
+                       f"that cost nothing.")
+                options.insert(0, option("decrease", reduced, why, coverage(reduced, stress), stress))
             else:
                 if need > target:
                     reason = (f"The replay asks for {need}, within ±{band} of {target}: too small a move to be sure of "

@@ -5720,7 +5720,14 @@ LABOUR_STRATEGY = (
     "on Monday and 500k on Friday can lend up to half its rostered people on Friday, and nobody on Monday. Size "
     "cross-training to cover the receiving team's busy days from the sources' quiet ones (labour_balance: "
     "pool_for_busy_days), and no more: a larger pool is overcapacity, putting cross-trainees on work veterans "
-    "could do and lowering the veteran share. Balance headcount between departments before adding training.")
+    "could do and lowering the veteran share. Balance headcount between departments before adding training. "
+    "Inside a protected season (peak), judged on its own shifts, the season is the test, not the risk: shifts that "
+    "shipped their volume with fewer people trained than the target prove the target too high, so recommend "
+    "decrease, to no fewer than the people trained now (that untrains nobody and stops training for a gap that "
+    "cost nothing). Hold is for the weeks before a season, or a cut below the people trained now. State the "
+    "assumption your pick rests on. Where the data cannot settle it (\"data_needed\": in peak, shifts that missed "
+    "plan may have been capped by the building, CPT or volume that did not arrive, not by labour), say which data "
+    "would.")
 
 
 XT_LABOUR_PROMPT = """Review one fulfilment-centre cross-training standard. Select one of
@@ -6236,7 +6243,8 @@ def _xt_questions(prep, result, settings, view, answers):
     ask("season:other", "season",
         "Besides " + (", ".join(x["name"] for x in settings.get("seasons") or []) or "the seasons set") +
         ", is there a period when demand changes a lot (Prime Day, Black Friday, a sale)?",
-        "A season is judged on its own days, and cross-training pools are held before a protected one.",
+        "A season is judged on its own days. Pools are held before a protected one; inside it, its own shifts are "
+        "the test, and a target they show to be too high is lowered to the people trained now.",
         [("none", "No")], free=True)
     return questions
 
@@ -6537,8 +6545,8 @@ Where a source department's spare is shared with other standards ("shared_spare"
 when it is shared out is the realistic one.
 
 Actions: keep, increase, decrease, switch (to one other department, named in "source"), hire \
-(veterans into the home department; give "hire"), hold (keep the current target through a season \
-although the replay would cut it), remove (no cross-training standard). Give the target you \
+(veterans into the home department; give "hire"), hold (keep the current target in the weeks \
+before a protected season although the replay would cut it), remove (no cross-training standard). Give the target you \
 predict (whole people), and a confidence from 0 to 1 that it is right for the period ahead.
 
 The application will recompute coverage and training for your pick and show it beside yours; a \
@@ -6635,6 +6643,9 @@ def _xt_predict_payload(view):
                        "switch_to": (c.get("alternative") or {}).get("department")},
             "coverage_now": round(c["coverage"], 3) if c.get("coverage") is not None else None,
             "bar_used": round(c["bar"], 3), "replayed_shifts": c["days"], "season_note": c.get("season_note"),
+            "in_season_shifts_met": ({"met": c["season_met"], "of": c["season_shifts"],
+                                      "trained_now": c.get("trained_now")} if c.get("season_shifts") else None),
+            "data_needed": c.get("data_needed"),
             "peak_cross_trainees_used": c.get("peak_xt"), "lend_days": c.get("lend_days"),
             "curve": c.get("curve"),
             "options": [{k: o[k] for k in ("department", "target", "coverage", "trained_now", "new_trainees",
