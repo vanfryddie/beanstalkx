@@ -995,6 +995,39 @@ check("while a field that cannot be taken is named and the rest still saved",
       "Not saved: Absence must be between 0 and 60" in text and st["absence_pct"] != 99)
 check("and a policy row with nobody named is not saved as home-only", "say who may staff Rebin" in text
       and "process:rebin" not in st["policies"])
+def _forget_capacity():
+    # Never saved, as the scratch site started: the checks below save it.
+    db.set_current_site(SITE2)
+    _c = db.get_db()
+    _c.execute("DELETE FROM app_settings WHERE key IN (?, ?)", ("xt_capacity", "xt_capacity_share"))
+    _c.commit()
+    _c.close()
+
+
+_forget_capacity()
+check("a site that never saved machine capacity reads SCN2's sheet",
+      application._xt_eval_settings()["capacity_text"] == X.DEFAULT_CAPACITY
+      and len(application._xt_eval_settings()["capacity"]) == 8)
+db.set_current_site("SCN2")
+r = fc.post("/ld-management/cross-training/model/configuration", data={
+    "capacity": "Pack Singles / Scan Verify Medium = 2100\nPack Multis / Pack Merge = 4000", "capacity_share": "80"},
+    follow_redirects=True)
+text = r.get_data(as_text=True)
+db.set_current_site(SITE2)
+st = application._xt_eval_settings()
+db.set_current_site("SCN2")
+check("machine capacity and its share save with the rest of the form",
+      [x["tph"] for x in st["capacity"]] == [2100, 4000] and st["capacity_share"] == 80
+      and "machine capacity" in text, (st["capacity"], st["capacity_share"]))
+r = fc.post("/ld-management/cross-training/model/configuration", data={"capacity": "Pack Singles = 2100"},
+            follow_redirects=True)
+db.set_current_site(SITE2)
+st = application._xt_eval_settings()
+db.set_current_site("SCN2")
+check("and a capacity line without its FCLM function is named, the saved sheet kept",
+      "could not read 1 machine capacity line" in r.get_data(as_text=True) and len(st["capacity"]) == 2)
+_forget_capacity()
+db.set_current_site("SCN2")
 r = fc.post("/ld-management/cross-training/model/configuration", data={"forget": ["season:other"]},
             follow_redirects=True)
 check("forgetting answers goes in the same save", "1 answer forgotten" in r.get_data(as_text=True))
@@ -1264,12 +1297,16 @@ print("\n9d. Peak is the test, not the risk (10 Dec)")
 # hold, so the page went on asking for 16 more people to be trained.
 
 
-def peak_world(trained=6, used=6, met=True, today=None, start=date(2026, 11, 20), days=20):
+def peak_world(trained=6, used=6, met=True, today=None, start=date(2026, 11, 20), days=20,
+               capacity=None, on_line=1.0):
     """Receive owns Stow with 16 veterans. Of Pack's 30, `trained` are
     trained in Stow and `used` of them work it on every Peak shift; the
     weeks before Peak, Receive's veterans do Stow alone. With `met` false,
-    the plan asks for 4,000 more a shift than was shipped."""
-    hours, roster, cal, pday, aday = [], [], [], [], []
+    the plan asks for 4,000 more a shift than was shipped. With
+    `capacity` (lines of xt_planning.parse_capacity), Stow's units go
+    through FCLM's "Stow Line / Stow Each" stream, `on_line` of them,
+    the rest through "Stow Line / Stow Manual"."""
+    hours, roster, cal, pday, aday, streams = [], [], [], [], [], []
     for dept, proc, n in (("Receive", "Stow", 16), ("Pack", "Pack", 30)):
         for i in range(n):
             login = f"zpk_{dept.lower()}{i}"
@@ -1287,6 +1324,10 @@ def peak_world(trained=6, used=6, met=True, today=None, start=date(2026, 11, 20)
         stow = 16000 + 1000 * used if inpeak else 14000
         pday.append({"work_date": ds, "shift": "early", "process": "Stow", "department": "Receive", "units": stow,
                      "hours": stow / 100, "plan_units": stow if met else stow + 4000, "plan_rate": 100})
+        streams.append({"work_date": ds, "shift": "early", "process_name": "Stow Line", "function_name": "Stow Each",
+                        "process": "Stow", "units": stow * on_line})
+        streams.append({"work_date": ds, "shift": "early", "process_name": "Stow Line", "function_name": "Stow Manual",
+                        "process": "Stow", "units": stow * (1 - on_line)})
         pday.append({"work_date": ds, "shift": "early", "process": "Pack", "department": "Pack",
                      "units": 20000, "hours": 200, "plan_units": 20000, "plan_rate": 100})
         for i in range(16):
@@ -1298,7 +1339,8 @@ def peak_world(trained=6, used=6, met=True, today=None, start=date(2026, 11, 20)
             proc = "Stow" if i < lent else ("Pack" if i < lent + 20 else "Indirect")
             aday.append({"work_date": ds, "shift": "early", "employee_login": f"zpk_pack{i}", "process": proc,
                          "units": 0 if proc == "Indirect" else 1000, "hours": 10})
-    return X.Prepared({"roster": roster, "hours": hours, "calendar": cal, "process_day": pday, "associate_day": aday},
+    return X.Prepared({"roster": roster, "hours": hours, "calendar": cal, "process_day": pday, "associate_day": aday,
+                       "capacity": {"lines": capacity, "share": 85, "streams": streams} if capacity else None},
                       today=today or start + timedelta(days=days), window_weeks=8)
 
 
@@ -1346,9 +1388,95 @@ check("and before peak the workspace keeps it", ws_pre["options"][0]["key"] in (
 ws_miss = TargetReview(peak_world(met=False), WS, {}).evaluate_path(WS_PATH, set())
 check("and names the missing capacity data when peak shifts missed plan",
       any("capacity" in n for n in ws_miss.get("notes") or []), ws_miss.get("notes"))
+
+print("\n9e. Machine capacity: a shift the lines capped is not short of people (10 Dec)")
+lines, bad = X.parse_capacity(X.DEFAULT_CAPACITY + "\nnot a line\nPack Singles / Scan Verify Small = lots")
+check("SCN2's capacity sheet reads, combined streams included, and bad lines are named",
+      len(lines) == 8 and lines[-1]["tph"] == 6700
+      and lines[-1]["streams"] == [("packsingles", "slamatpack"), ("packlevautofold", "smartpaper")]
+      and bad == ["not a line", "Pack Singles / Scan Verify Small = lots"], (len(lines), bad))
+# 2,000 an hour over a 10-hour shift, full at 85%: 17,000. Peak shipped
+# 22,000 a shift against a plan of 26,000; the weeks before, 14,000.
+STOW_LINE, _ = X.parse_capacity("Stow Line / Stow Each = 2000")
+cap_world = peak_world(met=False, capacity=STOW_LINE)
+cap = X.evaluate(cap_world, PEAK_PATH, PEAK)["cells"][("Stow", "early")]
+check("peak shifts that shipped at the line's capacity count as met, and none before peak is capped",
+      cap["capped_shifts"] == 20 and cap["season_met"] == 20 and len(cap_world.capped) == 20
+      and all(d >= "2026-11-20" for d, _s, _p in cap_world.capped),
+      {k: cap.get(k) for k in ("capped_shifts", "season_met", "season_shifts")})
+check("so the target comes down to the people trained, with no data asked for",
+      cap["verdict"] == "decrease" and cap["new_target"] == 6 and not cap.get("data_needed")
+      and any("ran at the machines' capacity" in x and "Stow Line / Stow Each" in x for x in cap["evidence"]),
+      (cap["verdict"], cap.get("new_target"), cap.get("data_needed")))
+check("the shipped row is copied, never changed: the plan as read is kept on it",
+      cap_world.pday[("2026-12-01", "early", "stow")]["capped"]["plan_units"] == 26000
+      and cap_world.pday[("2026-12-01", "early", "stow")]["plan_units"] == 22000)
+# 1,200 an hour is full at 10,200 a shift; half of peak's 22,000 is
+# 11,000 through it, so the line is full but carries only half of Stow.
+small, _ = X.parse_capacity("Stow Line / Stow Each = 1200")
+half_world = peak_world(met=False, capacity=small, on_line=0.5)
+half = X.evaluate(half_world, PEAK_PATH, PEAK)["cells"][("Stow", "early")]
+check("a process worked half off a full line is not capped by it: people could still have moved more",
+      half["capped_shifts"] == 0 and half["season_met"] == 0 and "stow" in half_world.capacity_known,
+      half["capped_shifts"])
+big, _ = X.parse_capacity("Stow Line / Stow Each = 3000")
+check("a line well under its maximum caps nothing",
+      X.evaluate(peak_world(met=False, capacity=big), PEAK_PATH, PEAK)["cells"][("Stow", "early")]["capped_shifts"] == 0)
+ws_cap = TargetReview(peak_world(met=False, capacity=STOW_LINE), WS, {}).evaluate_path(WS_PATH, set())
+check("the workspace reads the capped plan too: lowered to 6, not a hire",
+      ws_cap["options"][0]["key"] == "decrease" and ws_cap["options"][0]["target"] == 6
+      and not any("capacity" in n for n in ws_cap.get("notes") or []),
+      [(o["key"], o["target"]) for o in ws_cap["options"]])
+
+# The site's tables: the units through each stream come out of the
+# stored FCLM rows with the stream's FCLM process name and LDIS process.
+_c = db.get_db()
+_c.execute("INSERT INTO fclm_streams (process_id, function_id, process_name, function_name, job, process) "
+           "VALUES (?, ?, ?, ?, ?, ?)", ("9999001", "9999002", "Zz Cap Line", "Zz Scan", "Zz Job", "Zz Job"))
+for login, units in (("zzcap1", 400), ("zzcap2", 600)):
+    _c.execute("INSERT INTO fclm_stream_rows (span, period, shift, employee_login, process_id, function_id, "
+               "function_name, units, hours) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               ("day", "2031-01-05", "early", login, "9999001", "9999002", "Zz Scan", units, 5))
+_c.commit()
+_c.close()
+try:
+    got = [r for r in db.fclm_capacity_streams(since="2031-01-01") if r["process_name"] == "Zz Cap Line"]
+    check("stored FCLM rows give each stream's units a shift, its FCLM process and its LDIS process",
+          len(got) == 1 and got[0]["units"] == 1000 and got[0]["process"] == "Zz Job"
+          and got[0]["function_name"] == "Zz Scan", got)
+    loaded = db.load_planning_data(since="2031-01-01", capacity={"lines": STOW_LINE, "share": 85})
+    check("and the planning data carries them when capacity is set, and not otherwise",
+          loaded["capacity"]["lines"] == STOW_LINE and any(r["process"] == "Zz Job" for r in loaded["capacity"]["streams"])
+          and db.load_planning_data(since="2031-01-01")["capacity"] is None)
+finally:
+    _c = db.get_db()
+    _c.execute("DELETE FROM fclm_stream_rows WHERE process_id = ?", ("9999001",))
+    _c.execute("DELETE FROM fclm_streams WHERE process_id = ?", ("9999001",))
+    _c.commit()
+    _c.close()
+_seen = {}
+_real_load = db.load_planning_data
+def _spy_load(*a, **kw):
+    _seen.update(kw)
+    return _real_load(*a, **kw)
+db.load_planning_data = _spy_load
+try:
+    application._XT_PREP_CACHE.clear()
+    with application.app.test_request_context("/"):
+        application._xt_prepared(False, 8, [], 9.5)
+finally:
+    db.load_planning_data = _real_load
+    application._XT_PREP_CACHE.clear()
+check("the site's prepared data is loaded with its machine capacity",
+      (_seen.get("capacity") or {}).get("lines") and _seen["capacity"].get("share"), _seen.get("capacity"))
+rolled = __import__("xt_processes").roll_up_sm_history({"capacity": {"lines": [], "streams": [
+    {"process": "SP - SM1", "units": 5}, {"process": None, "units": 1}]}})
+check("the SM streams count toward Pack Singles when SM is rolled up, like their hours",
+      [r["process"] for r in rolled["capacity"]["streams"]] == ["Pack Singles", None], rolled["capacity"])
+
 check("LDOC is told peak is the test, to state its assumption and say which data it needs",
       all(t in application.CLM_LLM_SYSTEM_PREDICT for t in ("the season is the test", "State the assumption",
-                                                              "data_needed")))
+                                                              "data_needed", "shifts_capped_by_machines")))
 
 print("\n10. Questions that build the context")
 slow = world(vets=4, xt_units=500)

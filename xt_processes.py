@@ -80,4 +80,9 @@ def roll_up_sm_history(data):
                                           ("units", "hours", "plan_units"), process_totals=True),
                 associate_day=_roll_up_rows(data.get("associate_day", ()), ("work_date", "shift", "employee_login"),
                                             ("units", "hours")),
-                owner_overrides=normalized_owners)
+                owner_overrides=normalized_owners,
+                # Capped shifts are found per stream, then per process:
+                # the SM streams count toward Pack Singles like their hours.
+                capacity=dict(data["capacity"], streams=[
+                    dict(r, process=standard_process(r.get("process"))) for r in data["capacity"].get("streams") or ()])
+                if data.get("capacity") else None)

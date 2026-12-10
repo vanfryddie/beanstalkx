@@ -10,8 +10,11 @@
     <label>Fewest shifts to move a target <input type="number" name="min_shifts" min="1" max="60" step="1" value="{{ v.settings.min_shifts }}" title="With fewer replayed shifts the current target is kept"></label>
     <label>Training hours a person <input type="number" name="default_train_hours" min="1" max="400" step="1" value="{{ v.settings.default_train_hours | round | int }}"></label>
     <label>Protect pools this many weeks before a season <input type="number" name="protect_weeks" min="0" max="26" step="1" value="{{ v.settings.protect_weeks }}"></label>
-    <label class="xs-wide">Seasons, one per line, month-day to month-day. "protect" holds every cross-training pool on and before it.
+    <label class="xs-wide">Seasons, one per line, month-day to month-day. "protect" holds every cross-training pool in the weeks before it; inside it, its own shifts are the test.
       <textarea name="seasons" rows="2" placeholder="Peak = 11-20 to 01-03 protect">{{ v.settings.season_text }}</textarea></label>
+    <label>Machine running full at (% of its maximum over the shift) <input type="number" name="capacity_share" min="50" max="100" step="1" value="{{ v.settings.capacity_share | round | int }}" title="Lines stop for breaks and changeovers, so a full shift never reaches 100%"></label>
+    <label class="xs-wide">Machine capacity, units an hour: FCLM process / function = maximum, one line each; join streams that share one maximum with "+". A shift where the lines ran full counts as met: more people would not have moved more through them.
+      <textarea name="capacity" rows="4" placeholder="Pack Singles / Scan Verify Medium = 1900">{{ v.settings.capacity_text }}</textarea></label>
     <label class="xs-wide">FCLM function → process, one per line (for associate-day files that only carry FCLM names)
       <textarea name="function_map" rows="4" placeholder="RF Pick = Pick&#10;MultiLowDensityPick = Pick">{% for k, p in function_map.items() %}{{ k }} = {{ p }}
 {% endfor %}</textarea></label>

@@ -11794,10 +11794,13 @@ def planning_data_status():
     return status
 
 
-def load_planning_data(since=None):
+def load_planning_data(since=None, capacity=None):
     """Everything the standards evaluation reads, as plain rows. The
     evaluation itself (xt_planning.py) is pure arithmetic over these, so
-    the in-memory sample and a site's real tables go through one path."""
+    the in-memory sample and a site's real tables go through one path.
+    With `capacity` ({'lines', 'share'}, from the Configuration tab), the
+    units through each FCLM stream a shift come too, so the replay can
+    tell a shift the machines capped from one short of people."""
     conn = get_db()
     roster = [dict(r) for r in conn.execute(
         "SELECT employee_login, shift_pattern, shift, status FROM employee_roster").fetchall()]
@@ -11820,7 +11823,35 @@ def load_planning_data(since=None):
         owners = {}
     return {"roster": roster, "hours": hours, "calendar": calendar,
             "process_day": process_day, "associate_day": associate_day, "lend_rules": get_lend_rules(),
-            "owner_overrides": owners if isinstance(owners, dict) else {}}
+            "owner_overrides": owners if isinstance(owners, dict) else {},
+            "capacity": (dict(capacity, streams=fclm_capacity_streams(since))
+                         if capacity and capacity.get("lines") else None)}
+
+
+def fclm_capacity_streams(since=None):
+    """Units through each FCLM stream on each shift, with the stream's
+    FCLM process name (the capacity sheet's "PP ID") and the LDIS process
+    the stream map gives it, or None where it is unmapped. Summed in SQL:
+    the stored rows are one per person, a season of them is large."""
+    conn = get_db()
+    params = (since,) if since else ()
+    rows = conn.execute(
+        "SELECT period, shift, process_id, function_id, MAX(function_name) AS function_name, SUM(units) AS units "
+        "FROM fclm_stream_rows WHERE span = 'day'" + (" AND period >= ?" if since else "")
+        + " GROUP BY period, shift, process_id, function_id", params).fetchall()
+    names = {}
+    for r in conn.execute("SELECT process_id, process_name FROM fclm_streams "
+                          "WHERE process_name IS NOT NULL ORDER BY process_id").fetchall():
+        names.setdefault(r["process_id"], r["process_name"])
+    conn.close()
+    streams, by_name = fclm_stream_map(), fclm_stream_names()
+    out = []
+    for r in rows:
+        process, how = _fclm_process_for(r["process_id"], r["function_id"], r["function_name"], streams, by_name)
+        out.append({"work_date": r["period"], "shift": r["shift"], "process_name": names.get(r["process_id"]),
+                    "function_name": r["function_name"], "process": process if how else None,
+                    "units": float(r["units"] or 0.0)})
+    return out
 
 
 

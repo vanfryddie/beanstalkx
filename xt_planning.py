@@ -29,6 +29,7 @@ at 95% rather than 100% is what absorbs those.
 """
 import math
 import random
+import re
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 
@@ -216,6 +217,64 @@ class Prepared:
         for rule in data.get("lend_rules") or []:
             for wd in rule.get("weekdays") or range(7):
                 self.lend_blocks.add((_key(rule.get("department")), rule.get("shift") or "*", int(wd)))
+        # Shifts a machine capped (10 Dec): (day, shift, process) ->
+        # what the line could ship and which lines ran full. Set once,
+        # here, so every figure after reads the same capped plan.
+        self.capped = {}
+        self.capacity_known = set()
+        self._mark_capacity(data.get("capacity"))
+
+    def _mark_capacity(self, capacity):
+        """Where a process ran on machines that were at capacity, the
+        work there was to do is what shipped: more people would not have
+        moved more through the line. SCN2 shipped peak at the pack lines'
+        maximum with every target unmet, and the replay read each shift
+        that fell short of plan as too few people (10 Dec).
+
+        A line is full on a shift when the units through its FCLM
+        streams reach `share` of its maximum an hour over the shift's
+        hours (the lines stop for breaks, so never all of it). A process
+        is capped when full lines carried most of its units
+        (CAPPED_UNITS_SHARE): a process also worked off the machines
+        could still have moved more there. Its plan becomes what
+        shipped, so the shift is met, and the row says why."""
+        lines = (capacity or {}).get("lines") or []
+        rows = (capacity or {}).get("streams") or []
+        if not lines or not rows:
+            return
+        share = (capacity.get("share") or CAPACITY_SHARE * 100) / 100.0
+        line_of = {stream: i for i, line in enumerate(lines) for stream in line["streams"]}
+        through = defaultdict(float)
+        by_process = defaultdict(lambda: defaultdict(float))
+        for r in rows:
+            i = line_of.get((_name_key(r.get("process_name")), _name_key(r.get("function_name"))))
+            units = r.get("units") or 0.0
+            if i is not None:
+                through[(r["work_date"], r["shift"], i)] += units
+                if r.get("process"):
+                    self.capacity_known.add(_key(r["process"]))
+            if r.get("process"):
+                by_process[(r["work_date"], r["shift"], _key(r["process"]))][i] += units
+        for (d, s, p), split in by_process.items():
+            row = self.pday.get((d, s, p))
+            total = sum(split.values())
+            if not row or not total:
+                continue
+            length = self.length(d, s)
+            full = [i for i in split if i is not None
+                    and through[(d, s, i)] >= share * lines[i]["tph"] * length - 1e-9]
+            if sum(split[i] for i in full) < CAPPED_UNITS_SHARE * total:
+                continue
+            info = {"lines": [lines[i]["label"] for i in full],
+                    "capacity_units": round(sum(lines[i]["tph"] for i in full) * length),
+                    "plan_units": row.get("plan_units")}
+            self.capped[(d, s, p)] = info
+            # A copy: the rows may be shared with a cached sample or the
+            # loaded data, which must stay as read.
+            capped = dict(row, capped=info)
+            if row.get("plan_units") and row.get("units") is not None:
+                capped["plan_units"] = min(row["plan_units"], row["units"])
+            self.pday[(d, s, p)] = capped
 
     # -- small lookups ----------------------------------------------------
 
@@ -417,6 +476,61 @@ DEFAULT_POLICIES = ("SP - Auto SLAM = Pack Singles\nAFE - Rebin = Chutings\nAFE 
 # Peak runs from 20 November into the new year. "protect" means no
 # cross-training pool is cut while it is on or in the weeks before it.
 DEFAULT_SEASONS = "Peak = 11-20 to 01-03 protect"
+# The pack lines' maximum an hour, from SCN2's process-path sheet (10 Dec):
+# FCLM process / function (the sheet's "PP ID" and "PP Name", which are
+# the stream table's names) = units an hour. "+" joins streams that share
+# one maximum: Slam At Pack and SmartPaper together run at 6,700.
+DEFAULT_CAPACITY = ("Chuting / Scan Verify AFE = 8000\n"
+                    "Pack Multis / Pack Merge = 4000\n"
+                    "Pack Multis / Scan Verify Large = 4000\n"
+                    "Pack Multis / Scan Verify Small = 4000\n"
+                    "Pack Singles / Scan Verify Medium = 1900\n"
+                    "Pack Singles / Scan Verify Large = 1900\n"
+                    "Pack Singles / Scan Verify Small = 1700\n"
+                    "Pack Singles / Slam At Pack + Pack - Lev/Autofold / SmartPaper = 6700")
+# A line ran full on a shift at this share of its maximum over the shift's
+# hours: lines stop for breaks and changeovers, so 100% is never seen.
+CAPACITY_SHARE = 0.85
+# A process counts as capped when full lines carried this share of its
+# units; the rest was worked off the machines, where people still count.
+CAPPED_UNITS_SHARE = 0.8
+
+
+def _name_key(text):
+    """FCLM's names for one stream differ in spacing and dashes between
+    the sheet, the map and the reports ("Pack-Lev/Autofold", "Pack -
+    Lev/Autofold"); compared on letters and digits only."""
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def parse_capacity(text):
+    """'Pack Singles / Scan Verify Medium = 1900' into lines of
+    {'label', 'tph', 'streams': [(process key, function key)]}. The
+    function follows the last '/', so a process named with one
+    ('Pack - Lev/Autofold') still reads. Returns the lines and the lines
+    that could not be read."""
+    lines, bad = [], []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        left, sep, right = line.rpartition("=")
+        try:
+            tph = float(right.strip().replace(",", "").split()[0])
+        except (ValueError, IndexError):
+            tph = 0
+        streams = []
+        for part in left.split("+"):
+            process, slash, function = part.rpartition("/")
+            if not slash or not _name_key(process) or not _name_key(function):
+                streams = []
+                break
+            streams.append((_name_key(process), _name_key(function)))
+        if not sep or not streams or tph <= 0:
+            bad.append(line)
+            continue
+        lines.append({"label": left.strip(), "tph": tph, "streams": streams})
+    return lines, bad
 
 
 def parse_policies(text):
@@ -699,6 +813,7 @@ def evaluate_cell(prep, process, shift, current_target, sources, settings, scena
     rates = {S: xt_rate(S) for S in source_keys}
     keep_day, season_note = day_filter(prep, settings, scenario)
     days = _days(prep, process, shift, source_keys, vet_rate, rates, scenario, keep_day)
+    capped_days = [d["day"] for d in days if (d["day"], shift, process) in prep.capped] if scenario is None else []
     train_hours = (settings.get("train_hours") or {}).get(process) or settings.get("default_train_hours") or 40.0
     hourly = settings.get("hourly_cost") or 0.0
     trained_pool = prep.trained.get(process, set())
@@ -723,6 +838,9 @@ def evaluate_cell(prep, process, shift, current_target, sources, settings, scena
         "home_standard": home_named and not source_keys,
         "disallowed": [prep.departments.get(S, S) for S in disallowed],
         "season_note": season_note, "train_hours": train_hours, "hourly_cost": hourly,
+        "capped_shifts": len(capped_days),
+        "capped_lines": sorted({x for d in capped_days for x in prep.capped[(d, shift, process)]["lines"]}),
+        "capacity_known": process in prep.capacity_known,
         "trained_now": trained_now(source_keys + ([owner] if home_named else [])),
         "trained_by_source": {prep.departments.get(S, S): trained_now([S])
                               for S in ([owner] if home_named else []) + source_keys},
@@ -870,7 +988,7 @@ def evaluate_cell(prep, process, shift, current_target, sources, settings, scena
         # but at peak the limit is as often the building: capacity, CPT,
         # volume that never arrived. Nothing LDIS holds tells those apart,
         # so the evidence says what would (10 Dec).
-        if cell["season_met"] * 2 < len(days):
+        if cell["season_met"] * 2 < len(days) and process not in prep.capacity_known:
             cell["data_needed"] = (
                 f"{season['name']} shifts met plan on {cell['season_met']} of {len(days)}. The replay reads the "
                 f"misses as too few people; if the building, CPT or volume that did not arrive set the limit "
@@ -1276,6 +1394,10 @@ def evidence(cell):
                      f"{cell['new_target']} untrains nobody and stops training for a gap that cost nothing"
                      + (f"; after {cell['season']} the replay would go to {cell['held_from']}."
                         if cell.get("held_from") is not None else "."))
+    if cell.get("capped_shifts"):
+        lines.append(f"{cell['capped_shifts']} of {cell['days']} replayed shifts ran at the machines' capacity "
+                     f"({'; '.join(cell['capped_lines'])}): what shipped was all the line could take, so they "
+                     f"count as met. More people would not have moved more through it.")
     if cell.get("data_needed"):
         lines.append(cell["data_needed"])
     if cell["verdict"] == "hold":

@@ -5328,8 +5328,11 @@ def _xt_eval_settings():
     # site that cleared them on purpose, and must stay cleared.
     policy_text = xt_planning.DEFAULT_POLICIES if policy_text is None else policy_text
     season_text = xt_planning.DEFAULT_SEASONS if season_text is None else season_text
+    capacity_text = db.get_app_setting("xt_capacity")
+    capacity_text = xt_planning.DEFAULT_CAPACITY if capacity_text is None else capacity_text
     policies, bad_policies = xt_planning.parse_policies(policy_text)
     seasons, bad_seasons = xt_planning.parse_seasons(season_text)
+    capacity, bad_capacity = xt_planning.parse_capacity(capacity_text)
     return {
         "coverage_bar": setting("xt_eval_coverage_bar", 95, 50, 100) / 100.0,
         "absence_pct": setting("xt_eval_absence_pct", 8, 0, 60),
@@ -5338,6 +5341,8 @@ def _xt_eval_settings():
         "shift_hours": cost["shift_hours"],
         "policies": policies, "policy_text": policy_text, "bad_policies": bad_policies,
         "seasons": seasons, "season_text": season_text, "bad_seasons": bad_seasons,
+        "capacity": capacity, "capacity_text": capacity_text, "bad_capacity": bad_capacity,
+        "capacity_share": setting("xt_capacity_share", xt_planning.CAPACITY_SHARE * 100, 50, 100),
         "protect_weeks": int(setting("xt_protect_weeks", 8, 0, 26)),
         "min_shifts": int(setting("xt_min_shifts", xt_planning.DEFAULTS["min_shifts"], 1, 60)),
         "lend_priority": _json_setting("xt_lend_priority"),
@@ -5412,8 +5417,13 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
     context = repr((sorted((r["department"], r.get("shift") or "", tuple(r["weekdays"]))
                            for r in db.get_lend_rules()), db.get_app_setting("xt_process_owners")))
     fclm_point = None if sample else db._fclm_data_mark()
+    # The machines' capacity decides which shifts were capped, so it is
+    # part of the prepared data; edited on Configuration, like the rules.
+    settings = _xt_eval_settings()
+    capacity = {"lines": settings["capacity"], "share": settings["capacity_share"]}
     key = (db.get_current_site(), bool(sample), weeks, newest, date.today().isoformat(),
-           hash(fingerprint), shift_hours, context, fclm_point, combine_sm)
+           hash(fingerprint), shift_hours, context, fclm_point, combine_sm,
+           repr((settings["capacity_text"], settings["capacity_share"])))
     entry = _XT_PREP_CACHE.get(key)
     if entry is None:
         if sample:
@@ -5432,7 +5442,7 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
                     weeks=XT_MIX_WEEKS + 4))
         else:
             since = (date.today() - timedelta(weeks=weeks + 1)).isoformat()
-            data = db.load_planning_data(since=since)
+            data = db.load_planning_data(since=since, capacity=capacity)
         if combine_sm:
             data = xt_processes.roll_up_sm_history(data)
         entry = _XT_PREP_CACHE.put(key, (xt_planning.Prepared(data, window_weeks=weeks, shift_hours=shift_hours),
@@ -5727,7 +5737,8 @@ LABOUR_STRATEGY = (
     "cost nothing). Hold is for the weeks before a season, or a cut below the people trained now. State the "
     "assumption your pick rests on. Where the data cannot settle it (\"data_needed\": in peak, shifts that missed "
     "plan may have been capped by the building, CPT or volume that did not arrive, not by labour), say which data "
-    "would.")
+    "would. Shifts the machines capped (\"shifts_capped_by_machines\": the pack lines ran at their maximum) were "
+    "already met: more people would not have moved more through them.")
 
 
 XT_LABOUR_PROMPT = """Review one fulfilment-centre cross-training standard. Select one of
@@ -6646,6 +6657,8 @@ def _xt_predict_payload(view):
             "in_season_shifts_met": ({"met": c["season_met"], "of": c["season_shifts"],
                                       "trained_now": c.get("trained_now")} if c.get("season_shifts") else None),
             "data_needed": c.get("data_needed"),
+            "shifts_capped_by_machines": ({"shifts": c["capped_shifts"], "lines": c.get("capped_lines")}
+                                          if c.get("capped_shifts") else None),
             "peak_cross_trainees_used": c.get("peak_xt"), "lend_days": c.get("lend_days"),
             "curve": c.get("curve"),
             "options": [{k: o[k] for k in ("department", "target", "coverage", "trained_now", "new_trainees",
@@ -7167,7 +7180,8 @@ XT_EVAL_FIELDS = (("coverage_bar", "xt_eval_coverage_bar", 50, 100, "Coverage ba
                   ("window_weeks", "xt_eval_window_weeks", 2, 52, "Default window"),
                   ("protect_weeks", "xt_protect_weeks", 0, 26, "Weeks protected before a season"),
                   ("min_shifts", "xt_min_shifts", 1, 60, "Fewest shifts to move a target"),
-                  ("default_train_hours", "xt_default_train_hours", 1, 400, "Training hours a person"))
+                  ("default_train_hours", "xt_default_train_hours", 1, 400, "Training hours a person"),
+                  ("capacity_share", "xt_capacity_share", 50, 100, "Share of machine capacity that counts as full"))
 
 
 def _xt_apply_eval_settings(form, login_id):
@@ -7194,15 +7208,18 @@ def _xt_apply_eval_settings(form, login_id):
     for field, key, parse, default, label in (
             ("policies", "xt_staffing_policies", xt_planning.parse_policies, xt_planning.DEFAULT_POLICIES,
              "staffing policies"),
-            ("seasons", "xt_seasons", xt_planning.parse_seasons, xt_planning.DEFAULT_SEASONS, "seasons")):
+            ("seasons", "xt_seasons", xt_planning.parse_seasons, xt_planning.DEFAULT_SEASONS, "seasons"),
+            ("capacity", "xt_capacity", xt_planning.parse_capacity, xt_planning.DEFAULT_CAPACITY,
+             "machine capacity")):
         if field not in form:
             continue
         text = (form.get(field) or "").strip()
         _parsed, bad = parse(text)
         if bad:
             problems.append(f"could not read {len(bad)} {label} line(s): " + "; ".join(bad[:3])
-                            + (" — policies look like 'SPP = Pack Singles' or 'Rebin = home'" if field == "policies"
-                               else " — seasons look like 'Peak = 11-20 to 01-03 protect'"))
+                            + {"policies": " — policies look like 'SPP = Pack Singles' or 'Rebin = home'",
+                               "seasons": " — seasons look like 'Peak = 11-20 to 01-03 protect'",
+                               "capacity": " — capacity looks like 'Pack Singles / Scan Verify Medium = 1900'"}[field])
             continue
         current = db.get_app_setting(key)
         if (default if current is None else current).strip() != text:

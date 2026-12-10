@@ -512,6 +512,23 @@ cleared and must stay cleared.
     shown in the evidence, the workspace notes and LDOC's payload.
   - LDOC is told to state the assumption its pick rests on and what data
     would settle it.
+- **Machine capacity** (10 Dec, SCN2's process-path sheet,
+  `DEFAULT_CAPACITY`): max units an hour per FCLM stream, written
+  `FCLM process / function = max` (the sheet's "PP ID" / "PP Name" are
+  the stream table's names); `+` joins streams sharing one maximum
+  (Slam At Pack + SmartPaper = 6,700). Edited on Configuration
+  (`xt_capacity`, `xt_capacity_share`), part of the prepared-data key.
+  - `db.fclm_capacity_streams` sums the stored stream rows per shift in
+    SQL; `Prepared._mark_capacity` calls a line full at
+    `CAPACITY_SHARE` (85%) of max × shift hours (lines stop for breaks),
+    and a process capped when full lines carried `CAPPED_UNITS_SHARE`
+    (80%) of its units: work off the machines could still use people.
+  - A capped shift's plan becomes what shipped, on a copy of the row
+    (`capped` keeps the plan as read), so the replay, the workspace and
+    the labour balance all count it met. The evidence says how many
+    shifts were capped; such a process asks for no capacity data.
+  - The sheet covers the pack lines only. Processes upstream of them
+    (pick, stow) are not capped by it.
 - **Training cost**: 40 h a person by default (`XT_DEFAULT_TRAIN_HOURS`;
   per-process hours override it). Each verdict carries `new_trainees`,
   counted per source on its share of the target against the people
