@@ -369,8 +369,9 @@ check("the panel shows each standard's target, the recommendation and why",
       and "lower it to 4." in out, out[:400])
 check("and a standard with nothing to judge in the quarter shows why, without breaking the panel",
       "No volume for this process on the quarter" in out)
-check("LDOC is told targets rest on history, not forecasts",
-      "never on forecast volume" in application.LABOUR_STRATEGY and "20 hours in 60 days" in application.LABOUR_STRATEGY)
+check("LDOC is told targets rest on history and the site's own plan, never on volume LDIS invents, veterans first",
+      "never on volume LDIS invents" in application.LABOUR_STRATEGY and "20 hours in 60 days" in application.LABOUR_STRATEGY
+      and "veteran hours always go first" in application.LABOUR_STRATEGY)
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "application.py")).read()
 check("and the predict payload carries no volume forecast",
       "units_a_day_next_4_weeks" not in src and "weekly_plan_ahead" not in src)

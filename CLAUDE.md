@@ -306,6 +306,38 @@ feeds it an invented site for the **Sample data** toggle.
   only source is the home team is a `home_standard`, kept, with the
   people still to train costed. Dropped as a source, it once showed
   nobody trained and was told to remove itself.
+- **Hours first** (11 Dec, the site's fundamental logic; rate is not in
+  it). `xt_planning.hours_cover` leads the workspace's verdict; the
+  rate-based review stays in the evidence (`rate_summary`) and a missing
+  UPH no longer holds a path.
+  - A process's need is the hours booked on it, scaled up where its
+    planned volume was not done (machine-capped shifts already count as
+    done).
+  - Veterans go first: the home team's available hours (SSPOT rostered
+    less absence, else the hours they booked). The gap is the department's
+    need past them, split over its processes by need.
+  - Cross-trainees cover the gap up to `ct_max_share` of the process's
+    hours (Configuration, default 25%, `CT_MAX_SHARE`), and no more than
+    the sources spare on an average shift (available less their own need;
+    a lending rule leaves nothing). The rest is hires.
+  - Sized on a busy shift (90th percentile) over the sources' presence.
+    Inside the band it is keep. Cross-trainee hours booked while veterans
+    had hours unused are `avoidable_xt_hours`.
+  - With weekly plans uploaded, the plan's next ten weeks scale the same
+    weekday's history by the side's planned Assignments, against the
+    window's own planned days or else this week's plan. That figure leads
+    where it has a week of days, with history beside it.
+  - Standards into one process and shift share one gap (`shared_cover`):
+    sized once on all their sources, split by what each can spare. A home
+    standard has nothing to lend and keeps its own review.
+  - The season rules hold: inside a protected season a decrease goes no
+    lower than the people trained now; before one, the pool is held.
+  - LDOC gets it as the evidence's `hours` (consult) and each item's
+    `hours` (predict), and `LABOUR_STRATEGY` states the logic.
+- **Vet / CT share** (11 Dec): qualifications only. The home team's
+  trained people against those trained from the sources, small in the
+  corner of each Cross-Training Standards card (`_xt_shift_counts`,
+  `home=`) and on each workspace cell and panel (`_xt_qualification_mix`).
 - **Labour balance** (3 Dec, a senior's strategy, `LABOUR_STRATEGY`):
   keep every department's veteran share high and let the rate follow
   from it; the rate is the result, not the requirement. A team whose
@@ -560,12 +592,14 @@ GalaxyBI's weekly plan print ("Online Print File EU", PDF; SCN2's wk49,
 - A path's department is where the rate pages print it (above "IB Total"
   is IB, and so on). Plan and FCLM names meet on `path_key`: per-word
   plurals dropped, plus `PATH_ALIASES` (Chuting = Pack Chuting).
-- **No forecasting** (11 Dec, the site's call: it has teams that forecast).
-  A forward forecast from the plan was built on 10 Dec and removed. The
-  learnt forecast no longer goes in LDOC's predict payload either, and
-  LDOC is told targets rest on what happened. Week to week, targets rest on
-  the last eight weeks: the window proficiency rests on (20 h in 60 days,
-  `PROFICIENCY_HOURS`).
+- **No forecasting by LDIS** (11 Dec, the site's call: it has teams that
+  forecast). A forward forecast LDIS built from the plan (10 Dec) was
+  removed, and the learnt forecast is out of LDOC's predict payload. Week
+  to week, targets rest on the last eight weeks: the window proficiency
+  rests on (20 h in 60 days, `PROFICIENCY_HOURS`). The plan's own next ten
+  weeks are the site's forecast, not LDIS's, and scale the hours cover
+  (below); `load_planning_data(with_plan=True)` feeds the workspace, with
+  `ops_plan_mark()` in the prepared data's key.
 - **Quarter review** (`xt_planning.quarter_review`, `/model/quarter-review`,
   `_xt_quarter_review.html` under the workspace). Once a quarter is done,
   a manager builds it, and it is stored in `xt_quarter_reviews` (8 kept).

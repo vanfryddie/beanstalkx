@@ -224,8 +224,12 @@ def routes():
         page = result.get_data(as_text=True)
         check("primary model page contains approved and internal paths with complete case detail",
               result.status_code == 200 and "PICK to PACK" in page and "RECEIVE to PACK" in page
-              and "Lower target to 3" in page and "Internal Pick" in page and "Internal cross-training standards" in page
+              and "Lower target to 1" in page and "Internal Pick" in page and "Internal cross-training standards" in page
               and "Planned volume &amp; scenarios" not in page and "Assumptions and limits" in page)
+        check("the hours-first argument leads the selected path, veterans first, with the hires past the share",
+              "Hours: veterans first" in page and "Lean target: 1 cross-trainee" in page and "to hire in Pack" in page)
+        check("each cell and the panel carry the vet / cross-trainee share of the qualified pool",
+              "Vet 40% · CT 60%" in page and "Qualified: Vet 40% · CT 60% (2 / 3)" in page)
         check("the selected route renders the consultation control using its exact standard ID",
               'name="xt_path" value="21"' in page and "Get LDOC’s recommendation" in page)
         req = {"scenario": "general", "xt_path": "21", "xt_shift": SH, "sample": "0",
@@ -233,8 +237,10 @@ def routes():
         response = client.post(CONSULT, json=req)
         pick = response.get_json()
         check("Claude chooses a server-checked option for the exact path and shift",
-              response.status_code == 200 and pick["choice"]["target"] == 3 and calls[0]["trained"] == 3
+              response.status_code == 200 and pick["choice"]["target"] == 1 and calls[0]["trained"] == 3
               and calls[0]["configured_target"] == 4 and calls[0]["source_departments"] == ["Receive"])
+        check("LDOC is given the hours argument with the evidence",
+              calls[0]["evidence"]["hours"]["recommended"] == 1 and calls[0]["evidence"]["hours"]["ct_max_share"] == 0.25)
         check("consultation only receives aggregate evidence", "synthetic_target" not in json.dumps(calls))
         req["question"] = "Try another number"
         check("consultation rejects invented options", client.post(CONSULT, json=req).get_json()["status"] == "unchecked")

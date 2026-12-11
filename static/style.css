@@ -1007,6 +1007,10 @@ td[style*="background:#eef5fc"] { background: rgba(41,151,255,.10) !important; }
 .xt-shift-card-negative::before { background: var(--red); }
 .xt-shift-card-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 11px; }
 .xt-shift-card-header > span:first-child { color: #d1d1d6; font-size: 11.5px; font-weight: 650; }
+/* Vet against cross-trainee share of the qualified pool (11 Dec): small on
+   purpose, it qualifies the count beside it rather than competing with it. */
+.xt-qual-mix { margin-left: 4px; color: var(--text-lo); font-size: 9.5px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.xtw-qual { display: block; margin: 2px 0 0; }
 .xt-variance { padding: 4px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 650; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .xt-variance-positive { color: #55dc70; background: rgba(48,209,88,.12); }
 .xt-variance-negative { color: #ff6961; background: rgba(255,69,58,.13); }

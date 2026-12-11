@@ -5345,6 +5345,7 @@ def _xt_eval_settings():
         "capacity": capacity, "capacity_text": capacity_text, "bad_capacity": bad_capacity,
         "capacity_share": setting("xt_capacity_share", xt_planning.CAPACITY_SHARE * 100, 50, 100),
         "protect_weeks": int(setting("xt_protect_weeks", 8, 0, 26)),
+        "ct_max_share": setting("xt_ct_max_share", xt_planning.CT_MAX_SHARE * 100, 0, 100) / 100.0,
         "min_shifts": int(setting("xt_min_shifts", xt_planning.DEFAULTS["min_shifts"], 1, 60)),
         "lend_priority": _json_setting("xt_lend_priority"),
         "owner_overrides": _json_setting("xt_process_owners"),
@@ -5418,13 +5419,15 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
     context = repr((sorted((r["department"], r.get("shift") or "", tuple(r["weekdays"]))
                            for r in db.get_lend_rules()), db.get_app_setting("xt_process_owners")))
     fclm_point = None if sample else db._fclm_data_mark()
+    # The weekly plans scale the hours cover's next ten weeks (11 Dec).
+    plan_point = None if sample else db.ops_plan_mark()
     # The machines' capacity decides which shifts were capped, so it is
     # part of the prepared data; edited on Configuration, like the rules.
     settings = _xt_eval_settings()
     capacity = {"lines": settings["capacity"], "share": settings["capacity_share"]}
     key = (db.get_current_site(), bool(sample), weeks, newest, date.today().isoformat(),
            hash(fingerprint), shift_hours, context, fclm_point, combine_sm,
-           repr((settings["capacity_text"], settings["capacity_share"])))
+           repr((settings["capacity_text"], settings["capacity_share"])), plan_point)
     entry = _XT_PREP_CACHE.get(key)
     if entry is None:
         if sample:
@@ -5443,7 +5446,7 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
                     weeks=XT_MIX_WEEKS + 4))
         else:
             since = (date.today() - timedelta(weeks=weeks + 1)).isoformat()
-            data = db.load_planning_data(since=since, capacity=capacity)
+            data = db.load_planning_data(since=since, capacity=capacity, with_plan=True)
         if combine_sm:
             data = xt_processes.roll_up_sm_history(data)
         entry = _XT_PREP_CACHE.put(key, (xt_planning.Prepared(data, window_weeks=weeks, shift_hours=shift_hours),
@@ -5752,8 +5755,14 @@ LABOUR_STRATEGY = (
     "plan may have been capped by the building, CPT or volume that did not arrive, not by labour), say which data "
     "would. Shifts the machines capped (\"shifts_capped_by_machines\": the pack lines ran at their maximum) were "
     "already met: more people would not have moved more through them."
-    " Targets rest on what happened, never on forecast volume: the site has teams that forecast. "
-    "The replay window is the last eight weeks, the window proficiency rests on (20 hours in 60 days).")
+    " Targets rest on what happened and on the site's own weekly plan, never on volume LDIS invents: the site "
+    "has teams that forecast. The replay window is the last eight weeks, the window proficiency rests on (20 hours "
+    "in 60 days). The fundamental logic is hours, not rate: veteran hours always go first; only the work's hours "
+    "beyond what the home team's veterans had available are a gap; cross-trainees cover that gap up to a set share "
+    "of the process's hours (\"ct_max_share\") and no more than the source departments can spare on an average "
+    "shift; past that it is a hire, not a cross-training target. Cross-trainee hours booked while veterans had "
+    "hours unused (\"avoidable_xt_hours\") are a reason to lower a target. The evidence's \"hours\" gives this for "
+    "the last eight weeks and, where weekly plans are uploaded, for the plan's next ten weeks.")
 
 
 XT_LABOUR_PROMPT = """Review one fulfilment-centre cross-training standard. Select one of
@@ -5880,6 +5889,8 @@ def _xt_target_workspace(scenario, args):
         # had spare on those days, and whether the target is overcapacity.
         balance = xt_planning.labour_balance(prep, settings)
         for group in groups.values():
+            covers = xt_planning.shared_cover(prep, group[0]["process_key"], group[0]["shift"],
+                                              [(p["path_id"], p["source_keys"], p["target"]) for p in group], settings)
             for p in group:
                 peers = {d for other in group if other["path_id"] != p["path_id"] for d in other["source_keys"]}
                 evidence = evaluator.evaluate_path(p, peers)
@@ -5889,6 +5900,7 @@ def _xt_target_workspace(scenario, args):
                                                    int(p["target"] * 0.1))
                 evidence["balance"] = bal
                 evidence["balance_lines"] = xt_planning.balance_lines(bal, {"target": p["target"]})
+                _xt_hours_first(prep, settings, p, evidence, owner, covers.get(p["path_id"]))
                 for option in evidence["options"]:
                     option["label"], option["tone"] = XT_TARGET_ACTIONS[option["key"]]
                 p.update(evidence=evidence, recommendation=evidence["options"][0])
@@ -5923,6 +5935,78 @@ def _xt_target_workspace(scenario, args):
             "mismatches": sum(p["evidence"]["pool_match"] is False for p in choices),
             "changes": sum(p["recommendation"]["key"] in ("increase", "decrease") for p in choices),
             "holds": sum(p["recommendation"]["key"] == "hold" for p in choices)}
+
+
+def _xt_qualification_mix(prep, p, owner):
+    """Veterans against cross-trainees qualified on a path and shift, by
+    qualification only: the home team's trained people, and those trained
+    from the path's other sources. The small "Vet % · CT %" on each cell."""
+    trained = prep.trained_by_shift.get((p["qualification_key"], p["shift"]), set())
+    vets = len(trained & prep.people.get((owner, p["shift"]), set())) if owner else 0
+    pool = set().union(*(prep.people.get((d, p["shift"]), set()) for d in p["source_keys"] if d != owner))
+    cts = len(trained & pool)
+    total = vets + cts
+    return {"vet_qualified": vets if owner else None, "ct_qualified": cts,
+            "vet_share": round(vets / total, 3) if owner and total else None}
+
+
+# Warnings that only say a rate could not be measured. The target rests on
+# hours now (11 Dec), so a missing UPH no longer holds a path.
+_XT_RATE_WARNINGS = ("UPH evidence", "lacks a measured rate")
+
+
+def _xt_hours_first(prep, settings, p, evidence, owner, hc):
+    """Put the fundamental logic in front (11 Dec, the site's call):
+    veteran hours first, cross-trainees for the gap up to the configured
+    share of the work, hires past it, and only what the sources can spare.
+    The rate-based review stays in the evidence, below it."""
+    p.update(_xt_qualification_mix(prep, p, owner))
+    # A home standard counts the home team itself: there is no lending to
+    # size, so its own review stands (shared_cover leaves it out).
+    evidence["hours"] = hc
+    evidence["hours_lines"] = xt_planning.hours_lines(hc)
+    if not hc:
+        return
+    warnings = evidence.get("warnings") or []
+    rate_only = [w for w in warnings if any(m in w for m in _XT_RATE_WARNINGS)]
+    blocking = [w for w in warnings if w not in rate_only]
+    if rate_only:
+        evidence["warnings"] = blocking
+        evidence.setdefault("notes", []).extend(rate_only)
+    key, target = hc["key"], hc["recommended"]
+    reason = evidence["hours_lines"][-1]
+    seasons = settings.get("seasons") or []
+    if key == "decrease" and hc["basis"] == "history":
+        # The season rules the replay keeps (10 Dec): inside a protected
+        # season its own shifts are the test, so a decrease stands but
+        # untrains nobody; in the weeks before one, the pool is held.
+        if (xt_planning.season_on(prep.window_end, seasons) or {}).get("protect"):
+            target = max(target, p["trained"])
+            if target >= p["target"] - hc["band"]:
+                key, target = "keep", p["target"]
+            reason += f" Inside the season the target goes no lower than the {p['trained']} trained now."
+        elif xt_planning.protected_season_near(prep.window_end, seasons, settings.get("protect_weeks", 8)):
+            key, target = "hold", p["target"]
+            reason = "A protected season starts within weeks: the pool is kept, not cut before it. " + reason
+    if key in ("keep", "hold"):
+        target = p["target"]
+    per_person = settings["train_hours"].get(p["process_key"], settings["default_train_hours"])
+    new = max(0, target - p["trained"]) if key == "increase" else 0
+    option = {"key": key, "target": target, "reason": reason, "coverage": None, "volume_factor": 1,
+              "new_trainees": new, "hire": hc["hire"] or None, "basis": "hours",
+              "training_hours": round(new * per_person, 1) if new else None}
+    if blocking:
+        # Something other than a rate is unresolved: the hold stays first
+        # and the hours verdict is offered next to it.
+        evidence["options"] = [evidence["options"][0], option] + [o for o in evidence["options"][1:] if o["key"] != key]
+        return
+    evidence["rate_summary"] = evidence.get("summary")
+    # The argument in four lines: how the hours split, what the veterans
+    # had, where the gap was, and the target that follows.
+    lines = evidence["hours_lines"]
+    evidence["summary"] = [line for line in lines if line.startswith(("Veterans worked", "On ", "Veterans had the hours"))
+                           or " veteran hours available " in line][:3] + [reason]
+    evidence["options"] = [option] + [o for o in evidence["options"] if o["key"] != key]
 
 
 @application.route("/ld-management/cross-training/model/standard-consult", methods=["POST"])
@@ -6687,6 +6771,11 @@ def _xt_predict_payload(view):
             # The receiving team's volume swing against who SSPOT had rostered,
             # its veteran share, and the pool its busy days call for.
             "labour_balance": c.get("balance"),
+            # The fundamental logic (11 Dec): veteran hours first, the gap
+            # to cross-trainees up to ct_max_share and the sources' spare,
+            # the rest to hires; over the window and the plan's next weeks.
+            "hours": (xt_planning.hours_cover(prep, key, c["shift"], c.get("sources") or [], c["target"], settings)
+                      if c.get("sources") and not c.get("home_standard") else None),
         }
     return context, items
 
@@ -7193,7 +7282,8 @@ XT_EVAL_FIELDS = (("coverage_bar", "xt_eval_coverage_bar", 50, 100, "Coverage ba
                   ("protect_weeks", "xt_protect_weeks", 0, 26, "Weeks protected before a season"),
                   ("min_shifts", "xt_min_shifts", 1, 60, "Fewest shifts to move a target"),
                   ("default_train_hours", "xt_default_train_hours", 1, 400, "Training hours a person"),
-                  ("capacity_share", "xt_capacity_share", 50, 100, "Share of machine capacity that counts as full"))
+                  ("capacity_share", "xt_capacity_share", 50, 100, "Share of machine capacity that counts as full"),
+                  ("ct_max_share", "xt_ct_max_share", 0, 100, "Most of a process's hours cross-trainees may cover"))
 
 
 def _xt_apply_eval_settings(form, login_id):

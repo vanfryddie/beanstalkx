@@ -13,7 +13,7 @@
       {% set s = row.shifts[shift] %}
       <section class="xt-shift-card {{ 'xt-shift-card-positive' if s.gap >= 0 else 'xt-shift-card-negative' }}" data-xt-shift-card data-shift-label="{{ shift|capitalize }}" data-actual="{{ s.actual }}" data-target="{{ s.target }}" data-gap="{{ s.gap }}">
         <header class="xt-shift-card-header">
-          <span>{{ shift|capitalize }} shift</span>
+          <span>{{ shift|capitalize }} shift{% if s.get('vet_share') is not none %} <span class="xt-qual-mix" title="Qualified on this path and shift: {{ s.vet_qualified }} from the home team, {{ s.ct_qualified }} cross-trained">Vet {{ (s.vet_share * 100)|round|int }}% · CT {{ 100 - (s.vet_share * 100)|round|int }}%</span>{% endif %}</span>
           <span class="xt-drop-heading">Lapsing in <span class="xt-drop-window-label">{{ xt_drop_days }}</span> Days</span>
         </header>
         <div class="xt-drop-projection" data-expiring-records='{{ s.expiring_records|tojson }}' data-target="{{ s.target }}" data-path-label="{{ row.label|e }}" data-shift-label="{{ shift|capitalize }}">

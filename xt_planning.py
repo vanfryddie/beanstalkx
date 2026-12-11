@@ -1870,6 +1870,358 @@ def balance_for_cell(prep, balance, process, shift, sources, target, band):
     }
 
 
+# -- hours first: veterans, then cross-trainees, then hires -------------------
+#
+# The fundamental logic (11 Dec, the site's call), and no rate in it. The
+# work a team's processes needed is the hours booked on them, grossed up
+# where the planned volume was not done. Its own veterans' hours go first:
+# the hours its people were rostered and there. Only what is left after
+# them, the gap, is cross-training's to cover, and only up to
+# CT_MAX_SHARE of the process's hours; past that it is a hire. Cross-
+# trainees come from the sources' spare: hours their people were there
+# beyond their own processes' need, on average. A target sized this way is
+# lean on purpose: every cross-trainee over it puts someone on work a
+# veteran could have done, and lowers the veteran share.
+
+CT_MAX_SHARE = 0.25
+PLAN_AHEAD_WEEKS = 10
+
+
+def _booked(prep, d, s):
+    """Hours each person booked on a day and shift, on any process."""
+    cache = prep.__dict__.setdefault("_booked", {})
+    if (d, s) not in cache:
+        out = defaultdict(float)
+        for p in prep.process_names:
+            for login, _u, h in prep.work.get((d, s, p), ()):
+                out[login] += h
+        cache[d, s] = out
+    return cache[d, s]
+
+
+def dept_hours(prep, dept, shift, absence_pct=None):
+    """Per window day: the hours each of a department's processes needed
+    (booked, scaled up where the plan was missed), the hours its own
+    people (veterans) and others (cross-trainees) worked on them, and the
+    hours its people were available — rostered by SSPOT less absence, or,
+    where SSPOT cannot say, the hours they booked."""
+    cache = prep.__dict__.setdefault("_dept_hours", {})
+    key = (dept, shift, absence_pct)
+    if key in cache:
+        return cache[key]
+    people = prep.people.get((dept, shift), set())
+    processes = prep.owned.get(dept) or []
+    measured, _n = measured_absence(prep, dept, shift) if people else (None, 0)
+    absence = (measured if measured is not None else (absence_pct if absence_pct is not None else DEFAULTS["absence_pct"])) / 100.0
+    out = {}
+    for d, s in prep.days:
+        if s != shift:
+            continue
+        length = prep.length(d, s)
+        need, vet, xt = {}, {}, {}
+        for p in processes:
+            rows = prep.work.get((d, s, p), ())
+            hours = sum(h for _l, _u, h in rows)
+            if not hours:
+                continue
+            units = sum(u for _l, u, _h in rows)
+            planned = prep.demand(prep.pday.get((d, s, p)))
+            scale = planned / units if units and planned > units else 1.0
+            need[p] = hours * scale
+            vet[p] = sum(h for l, _u, h in rows if prep.home_key.get(l, "") == dept)
+            xt[p] = hours - vet[p]
+        booked = _booked(prep, d, s)
+        rostered = 0
+        unknown = 0.0
+        for login in people:
+            on = prep.is_scheduled(login, d)
+            if on is None:
+                unknown += booked.get(login, 0.0)
+            else:
+                rostered += on
+        available = rostered * length * (1 - absence) + unknown
+        out[d] = {"need": need, "vet": vet, "xt": xt, "length": length,
+                  "available": available, "need_total": sum(need.values()),
+                  "vet_booked": sum(booked.get(l, 0.0) for l in people),
+                  "vet_own": sum(vet.values()), "people_available": available / length if length else 0.0,
+                  "blocked": prep.blocked(dept, shift, d)}
+    cache[key] = (out, len(people), round(absence * 100, 1))
+    return cache[key]
+
+
+def _spare_hours(day, factor=1.0):
+    """A source's hours spare on a day: there beyond its own work (scaled
+    by the plan's volume for a day ahead). A lending rule blocking the
+    day leaves it nothing to lend."""
+    if not day or day["blocked"]:
+        return 0.0
+    return max(0.0, day["available"] - day["need_total"] * factor)
+
+
+def _cover_day(need_p, need_d, avail_d, vet_own_d, xt_p, share_max, spare):
+    """One shift by the fundamental logic. The department's gap (its need
+    beyond its veterans' available hours) is split over its processes by
+    their share of the need; cross-trainees cover it up to share_max of
+    the process's hours and the sources' spare, and the rest is a hire.
+    Cross-trainee hours booked while the team's veterans had hours unused
+    are avoidable."""
+    share = need_p / need_d if need_d else 0.0
+    gap = max(0.0, need_d - avail_d) * share
+    ct = min(gap, share_max * need_p, spare)
+    slack = max(0.0, avail_d - vet_own_d) * share
+    return {"need": need_p, "gap": gap, "ct": ct, "hire": gap - ct,
+            "avoidable": min(xt_p, slack), "spare": spare}
+
+
+def _plan_factors(prep, dept, start, end):
+    """The weekly plan's own volume for a department's side, a day, as a
+    multiple of what the window carried: each future day's planned
+    Assignments over the same weekday's mean on window days the plans
+    cover, or, where no uploaded plan covers the window, over the current
+    week's plan (the volume running now). LDIS forecasts nothing: the
+    multiple is the site's plan, applied to its own history."""
+    if not prep.plan:
+        return {}, None
+    sides = Counter(_plan_side(prep, p) for p in prep.owned.get(dept) or [])
+    sides.pop(None, None)
+    if not sides:
+        return {}, None
+    side = sides.most_common(1)[0][0]
+    days = {d: v.get("assign") for d, v in (prep.plan.get("days", {}).get(side) or {}).items() if v.get("assign")}
+    base = defaultdict(list)
+    for d, v in days.items():
+        if prep.window_start <= d < prep.window_end:
+            base[date.fromisoformat(d).weekday()].append(v)
+    basis = "window"
+    if sum(len(v) for v in base.values()) < 7:
+        week = (prep.today - timedelta(days=prep.today.weekday() + 1)).isoformat()   # Sunday-start plan week
+        last = (date.fromisoformat(week) + timedelta(days=7)).isoformat()
+        base = defaultdict(list)
+        for d, v in days.items():
+            if week <= d < last:
+                base[date.fromisoformat(d).weekday()].append(v)
+        basis = "this week"
+    if not base:
+        return {}, None
+    overall = sum(sum(v) for v in base.values()) / sum(len(v) for v in base.values())
+    out = {}
+    for d, v in days.items():
+        if start <= d < end:
+            w = date.fromisoformat(d).weekday()
+            ref = (sum(base[w]) / len(base[w])) if base.get(w) else overall
+            if ref:
+                out[d] = v / ref
+    return out, {"side": side, "basis": basis}
+
+
+def hours_cover(prep, process, shift, sources, target, settings=None):
+    """The target one path needs by the fundamental logic, on the window's
+    shifts and, where the weekly plans run ahead, on the plan's next ten
+    weeks. Returns None where the process has no owner or no hours."""
+    settings = dict(DEFAULTS, **(settings or {}))
+    share_max = settings.get("ct_max_share", CT_MAX_SHARE)
+    p = _key(process)
+    owner = prep.owner.get(p)
+    if not owner:
+        return None
+    absence = settings.get("absence_pct")
+    dest, dest_people, dest_absence = dept_hours(prep, owner, shift, absence)
+    days = {d: x for d, x in dest.items() if x["need"].get(p)}
+    if not days:
+        return None
+    sources = [_key(S) for S in sources if _key(S) and _key(S) != owner]
+    tables = [dept_hours(prep, S, shift, absence) for S in sources]
+    # The sources' spare, on average over the shifts they have: what they
+    # can lend on a usual day, not on their quietest.
+    spare_by_day = defaultdict(float)
+    src_people = src_available = 0.0
+    for table, people, _abs in tables:
+        src_people += people
+        for d, x in table.items():
+            spare_by_day[d] += _spare_hours(x)
+        if table:
+            src_available += sum(x["people_available"] for x in table.values()) / len(table)
+    spare_mean = (sum(spare_by_day.values()) / len({d for t, _n, _a in tables for d in t})) if any(t for t, _n, _a in tables) else 0.0
+    availability = (src_available / src_people) if src_people else None
+
+    def judge(day_rows, spare_mean=spare_mean):
+        rows = [_cover_day(r["need_p"], r["need_d"], r["avail_d"], r["vet_own_d"], r["xt_p"], share_max, spare_mean)
+                for r in day_rows]
+        if not rows:
+            return None
+        length = _median([r["length"] for r in day_rows]) or prep.shift_hours
+        ct_busy = _quantile([r["ct"] for r in rows], 0.9) or 0.0
+        hire_busy = _quantile([r["hire"] for r in rows], 0.9) or 0.0
+        uncapped = [min(r["gap"], share_max * r["need"]) for r in rows]
+        gap_days = [r for r in rows if r["gap"] > 0.5]
+        people = (ct_busy / length / availability) if availability else (ct_busy / length if not sources else 0.0)
+        dest_avail = _median([r["avail_d"] / r["length"] for r in day_rows if r["length"]]) or 0.0
+        dest_share = dest_avail / dest_people if dest_people else 1.0
+        return {
+            "days": len(rows), "gap_days": len(gap_days),
+            "need_hours": round(sum(r["need"] for r in rows), 1),
+            "gap_hours": round(sum(r["gap"] for r in rows), 1),
+            "ct_hours": round(sum(r["ct"] for r in rows), 1),
+            "hire_hours": round(sum(r["hire"] for r in rows), 1),
+            "ct_busy_hours": round(ct_busy, 1), "hire_busy_hours": round(hire_busy, 1),
+            "ct_people": math.ceil(people - 1e-9) if people > 0 else 0,
+            "hire_people": math.ceil(hire_busy / length / (dest_share or 1.0) - 1e-9) if hire_busy > 0.5 else 0,
+            "capacity_short": bool(sources) and any(u > spare_mean + 0.5 for u in uncapped),
+            "length": round(length, 2),
+        }
+
+    past = judge([{"need_p": x["need"][p], "need_d": x["need_total"], "avail_d": x["available"],
+                   "vet_own_d": x["vet_own"], "xt_p": x["xt"].get(p, 0.0), "length": x["length"]}
+                  for _d, x in sorted(days.items())])
+    vet_h = sum(x["vet"][p] for x in days.values())
+    xt_h = sum(x["xt"][p] for x in days.values())
+    avail_h = sum(x["available"] * x["need"][p] / x["need_total"] for x in days.values() if x["need_total"])
+    vet_own_share = sum(x["vet_own"] * x["need"][p] / x["need_total"] for x in days.values() if x["need_total"])
+    avoidable = sum(_cover_day(x["need"][p], x["need_total"], x["available"], x["vet_own"], x["xt"].get(p, 0.0),
+                               share_max, spare_mean)["avoidable"] for x in days.values())
+
+    # The plan's next weeks: each future day is the same weekday's mean
+    # shift from the window, scaled by the plan's volume for it. Veterans'
+    # available hours are the weekday's as they were: the roster beyond
+    # SSPOT's export is not known.
+    ahead = None
+    start = prep.window_end
+    end = (prep.today + timedelta(weeks=PLAN_AHEAD_WEEKS)).isoformat()
+    factors, plan_basis = _plan_factors(prep, owner, start, end)
+    if factors:
+        by_weekday = defaultdict(list)
+        for d, x in days.items():
+            by_weekday[date.fromisoformat(d).weekday()].append(x)
+        future = []
+        for d, f in sorted(factors.items()):
+            same = by_weekday.get(date.fromisoformat(d).weekday())
+            if not same:
+                continue
+            n = len(same)
+            mean = {"need_p": sum(x["need"][p] for x in same) / n * f,
+                    "need_d": sum(x["need_total"] for x in same) / n * f,
+                    "avail_d": sum(x["available"] for x in same) / n,
+                    "vet_own_d": sum(x["vet_own"] for x in same) / n * f,
+                    "xt_p": sum(x["xt"].get(p, 0.0) for x in same) / n * f,
+                    "length": sum(x["length"] for x in same) / n}
+            future.append(mean)
+        if future:
+            # The sources' own work moves with their side's plan too: what
+            # they can spare ahead is their availability less that.
+            spare_ahead = 0.0
+            for S, (table, _n, _a) in zip(sources, tables):
+                if not table:
+                    continue
+                f_s, _b = _plan_factors(prep, S, start, end)
+                f_s = sum(f_s.values()) / len(f_s) if f_s else 1.0
+                spare_ahead += sum(_spare_hours(x, f_s) for x in table.values()) / len(table)
+            ahead = judge(future, spare_ahead if sources else 0.0)
+            ahead.update(plan_basis, first=min(factors), last=max(factors),
+                         factor=round(sum(factors.values()) / len(factors), 3))
+
+    use = ahead if ahead and ahead["days"] >= 7 else past
+    recommended = use["ct_people"]
+    key, band = _cover_key(recommended, target, settings)
+    return {
+        "process": prep.process_names.get(p, process), "team": prep.departments.get(owner, owner),
+        "shift": shift, "target": target, "recommended": recommended, "key": key, "band": band,
+        "basis": "plan" if use is ahead else "history", "past": past, "ahead": ahead,
+        "ct_max_share": share_max, "vet_hours": round(vet_h, 1), "xt_hours": round(xt_h, 1),
+        "vet_hour_share": round(vet_h / (vet_h + xt_h), 3) if vet_h + xt_h else None,
+        "vet_available_hours": round(avail_h, 1), "vet_used_hours": round(vet_own_share, 1),
+        "avoidable_xt_hours": round(avoidable, 1),
+        "source_spare_mean": round(spare_mean, 1) if sources else None,
+        "source_availability": round(availability, 3) if availability else None,
+        "team_absence_pct": dest_absence, "hire": use["hire_people"],
+    }
+
+
+def _cover_key(recommended, target, settings):
+    """Keep inside the band (10% of the target, at least one), else move."""
+    band = max(settings.get("band", 1), int(target * settings.get("band_pct", 10.0) / 100.0))
+    if abs(recommended - target) <= band:
+        return "keep", band
+    return ("increase" if recommended > target else "decrease"), band
+
+
+def shared_cover(prep, process, shift, parts, settings=None):
+    """Several standards feeding one process on one shift share one gap:
+    sized each alone, each would be given all of it. The cover is sized
+    once on all their sources together, then split by what each one's
+    sources can spare. parts: [(id, sources, target)]. Returns id -> cover."""
+    settings = dict(DEFAULTS, **(settings or {}))
+    owner = prep.owner.get(_key(process))
+    parts = [(i, [S for S in sources if _key(S) != owner], t) for i, sources, t in parts]
+    parts = [x for x in parts if x[1]]
+    if not parts:
+        return {}
+    every = sorted({_key(S) for _i, sources, _t in parts for S in sources})
+    whole = hours_cover(prep, process, shift, every, sum(t for _i, _s, t in parts), settings)
+    if not whole:
+        return {}
+    if len(parts) == 1:
+        i, _sources, t = parts[0]
+        return {i: whole}
+    alone = {i: hours_cover(prep, process, shift, sources, t, settings) for i, sources, t in parts}
+    weights = {i: (h["source_spare_mean"] or 0.0) if h else 0.0 for i, h in alone.items()}
+    total = sum(weights.values()) or float(len(weights))
+    if not sum(weights.values()):
+        weights = {i: 1.0 for i in weights}
+    # Largest remainder, so the parts add up to the whole.
+    raw = {i: whole["recommended"] * w / total for i, w in weights.items()}
+    give = {i: int(v) for i, v in raw.items()}
+    for i in sorted(raw, key=lambda i: raw[i] - give[i], reverse=True)[:whole["recommended"] - sum(give.values())]:
+        give[i] += 1
+    out = {}
+    for i, _sources, t in parts:
+        key, band = _cover_key(give[i], t, settings)
+        out[i] = dict(whole, target=t, recommended=give[i], key=key, band=band, shared_by=len(parts),
+                      whole_recommended=whole["recommended"], whole_target=whole["target"],
+                      source_spare_mean=alone[i]["source_spare_mean"] if alone.get(i) else None)
+    return out
+
+
+def hours_lines(h):
+    """The fundamental logic, in the evidence's words."""
+    if not h:
+        return []
+    past, ahead = h["past"], h["ahead"]
+    lines = []
+    if h["vet_hour_share"] is not None:
+        lines.append(f"Veterans worked {round(h['vet_hour_share'] * 100)}% of the {h['vet_hours'] + h['xt_hours']:g} hours "
+                     f"on {h['process']} ({h['vet_hours']:g} veteran, {h['xt_hours']:g} cross-trainee).")
+    lines.append(f"{h['team']} had {h['vet_available_hours']:g} veteran hours available for this work and used "
+                 f"{h['vet_used_hours']:g} on its own processes.")
+    if h["avoidable_xt_hours"] >= 1:
+        lines.append(f"{h['avoidable_xt_hours']:g} cross-trainee hours were booked while veterans had hours unused: "
+                     f"veterans should have had that work.")
+    if past["gap_days"]:
+        lines.append(f"On {past['gap_days']} of {past['days']} shifts the work needed more than the veterans available, "
+                     f"{past['gap_hours']:g} hours in all; cross-trainees cover up to "
+                     f"{round(h['ct_max_share'] * 100)}% of the process's hours ({past['ct_hours']:g}), "
+                     f"the rest ({past['hire_hours']:g}) is for hires.")
+    else:
+        lines.append(f"Veterans had the hours for the work on every one of {past['days']} shifts: "
+                     f"no cross-training is needed for volume.")
+    if h["source_spare_mean"] is not None:
+        lines.append(f"The sources had {h['source_spare_mean']:g} hours spare on an average shift"
+                     + (", less than the cover asked of them on some shifts; the rest is counted as hires."
+                        if past["capacity_short"] or (ahead and ahead["capacity_short"]) else "."))
+    if ahead:
+        lines.append(f"The weekly plan's next {ahead['days']} days ({ahead['first']} to {ahead['last']}) carry "
+                     f"{round(ahead['factor'] * 100)}% of the volume against {'the window' if ahead['basis'] == 'window' else 'this week'}: "
+                     f"{ahead['ct_people']} cross-trainees for its busy shifts"
+                     + (f", {ahead['hire_people']} to hire." if ahead["hire_people"] else "."))
+    if h.get("shared_by"):
+        lines.append(f"{h['shared_by']} standards feed {h['process']} on this shift: together they need "
+                     f"{h['whole_recommended']} (against {h['whole_target']}), split by what each one's sources can spare.")
+    lines.append(f"Lean target: {h['recommended']} cross-trainee{'' if h['recommended'] == 1 else 's'} "
+                 f"({'from the plan' if h['basis'] == 'plan' else 'from the last ' + str(past['days']) + ' shifts'}), "
+                 f"against {h['target']} now"
+                 + (f"; {h['hire']} to hire in {h['team']} beyond it." if h["hire"] else "."))
+    return lines
+
+
 # -- the quarter, looked back on ---------------------------------------------
 #
 # Targets are set from what happened, not from forecast volume: the site

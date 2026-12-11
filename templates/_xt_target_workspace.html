@@ -84,6 +84,7 @@
                    aria-label="{{ row.label }}, {{ shifts[shift] }}, {{ cell.trained }} trained, target {{ cell.target }}, {{ result.label }}"
                    {% if active %}aria-current="true"{% endif %}>
                   <span class="xtw-pool"><strong>{{ cell.trained }}</strong><span> / {{ cell.target }}</span></span>
+                  {% if cell.get('vet_share') is not none %}<span class="xt-qual-mix xtw-qual" title="Qualified on this shift: {{ cell.vet_qualified }} home team, {{ cell.ct_qualified }} cross-trained">Vet {{ (cell.vet_share * 100)|round|int }}% · CT {{ 100 - (cell.vet_share * 100)|round|int }}%</span>{% endif %}
                   <span class="xtw-action xtw-{{ result.tone }}">{{ result.label }}{% if result.target != cell.target %} to {{ result.target }}{% endif %}</span>
                 </a>
                 {% else %}<span class="xtw-muted">—</span>{% endif %}
@@ -108,6 +109,7 @@
         <h3 id="xtw-decision-title">{{ p.label }}</h3>
         <p>{{ p.source_departments | join(' + ') or 'Source missing' }} → {{ p.process or 'Destination missing' }}</p>
         {% if p.qualification_jobs %}<p>{{ p.qualification_jobs | join(', ') }}</p>{% endif %}
+        {% if p.get('vet_share') is not none %}<p class="xt-qual-mix">Qualified: Vet {{ (p.vet_share * 100)|round|int }}% · CT {{ 100 - (p.vet_share * 100)|round|int }}% ({{ p.vet_qualified }} / {{ p.ct_qualified }})</p>{% endif %}
       </div>
       <div class="xtw-verdict xtw-{{ o.tone }}">
         <p>{{ o.label }}</p>
@@ -164,6 +166,19 @@
           <div><dt>Coverage with proposed option{% if o.volume_factor > 1 %} · +10% volume test{% endif %}</dt><dd>{{ percent(o.coverage) }}</dd></div>
           {% endif %}
         </dl>
+        {% set h = e.get('hours') %}
+        {% if h %}
+        <h4 class="xtw-alt-title">Hours: veterans first</h4>
+        <dl>
+          <div><dt>Hours on {{ h.process }} · veteran / cross-trainee</dt><dd>{{ number(h.vet_hours) }} / {{ number(h.xt_hours) }}{% if h.vet_hour_share is not none %} <small>{{ percent(h.vet_hour_share) }} veteran</small>{% endif %}</dd></div>
+          <div><dt>Veteran hours available / used on {{ h.team }}'s own work</dt><dd>{{ number(h.vet_available_hours) }} / {{ number(h.vet_used_hours) }}</dd></div>
+          <div><dt>Cross-trainee hours while veterans had hours unused</dt><dd>{{ number(h.avoidable_xt_hours) }}</dd></div>
+          <div><dt>Gap past veterans · cross-trainees (up to {{ (h.ct_max_share * 100)|round|int }}%) / hires</dt><dd>{{ number(h.past.gap_hours) }} · {{ number(h.past.ct_hours) }} / {{ number(h.past.hire_hours) }} h</dd></div>
+          {% if h.source_spare_mean is not none %}<div><dt>Sources' spare hours on an average shift</dt><dd>{{ number(h.source_spare_mean) }}</dd></div>{% endif %}
+          <div><dt>Lean target · last {{ h.past.days }} shifts{% if h.ahead %} / plan's next {{ h.ahead.days }} days{% endif %}</dt><dd>{{ h.past.ct_people }}{% if h.ahead %} / {{ h.ahead.ct_people }}{% endif %}{% if h.hire %} <small>+{{ h.hire }} to hire</small>{% endif %}</dd></div>
+        </dl>
+        <ul class="xtw-summary">{% for line in e.get('hours_lines') %}<li>{{ line }}</li>{% endfor %}</ul>
+        {% endif %}
         {% if e.get('balance_lines') %}
         <h4 class="xtw-alt-title">Labour balance</h4>
         <ul class="xtw-summary">{% for line in e.get('balance_lines') %}<li>{{ line }}</li>{% endfor %}</ul>
@@ -195,6 +210,7 @@
           {% if p.qualification_jobs %}<li>Pack Singles counts each associate once if trained on any SM job. Workload and rates use the combined process and its historical job mix. Coverage is an estimate for the group.</li>{% endif %}
           <li>Coverage replays historical workload, observed attendance and known commitments. Missing source capacity receives no credit. The model uses recorded shift length or a configured fallback of {{ number(w.settings.shift_hours) }} hours.</li>
           <li>Other configured sources are held at their current qualified depth{% if e.peer_sources %} ({{ e.peer_sources | join(', ') }}){% endif %}. Review the combined effect before making several target changes.</li>
+          <li>The target rests on hours, veterans first: the work's hours (grossed up where the plan was missed) go to the home team's available hours, the gap past them to cross-trainees up to {{ (w.settings.get('ct_max_share', 0.25) * 100)|round|int }}% of the work and what the sources can spare on an average shift, and the rest to hires. Where weekly plans are uploaded, their next ten weeks scale the same weekday's history; LDIS forecasts nothing itself.</li>
           <li>Rates are judged against the home team on the same work and shift: a cross-trainee group at 90% of it is good, at 80% the least that counts as covering the work. The planned rate is shown as context and is used only where the home team has no measured rate. A change within 10% of the target is not proposed.</li>
           <li>Lower targets preserve peak source use. Completed-volume cuts also require a longer record and a 10% volume stress test.</li>
           {% if e.owner %}

@@ -9,6 +9,7 @@
     <label>Default window (weeks) <input type="number" name="window_weeks" min="2" max="52" step="1" value="{{ v.settings.window_weeks }}"></label>
     <label>Fewest shifts to move a target <input type="number" name="min_shifts" min="1" max="60" step="1" value="{{ v.settings.min_shifts }}" title="With fewer replayed shifts the current target is kept"></label>
     <label>Training hours a person <input type="number" name="default_train_hours" min="1" max="400" step="1" value="{{ v.settings.default_train_hours | round | int }}"></label>
+    <label>Most of a process's hours cross-trainees may cover (%) <input type="number" name="ct_max_share" min="0" max="100" step="1" value="{{ (v.settings.ct_max_share * 100) | round | int }}" title="Veteran hours first; past this share of the work, the gap is a hire, not a cross-training target"></label>
     <label>Protect pools this many weeks before a season <input type="number" name="protect_weeks" min="0" max="26" step="1" value="{{ v.settings.protect_weeks }}"></label>
     <label class="xs-wide">Seasons, one per line, month-day to month-day. "protect" holds every cross-training pool in the weeks before it; inside it, its own shifts are the test.
       <textarea name="seasons" rows="2" placeholder="Peak = 11-20 to 01-03 protect">{{ v.settings.season_text }}</textarea></label>

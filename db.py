@@ -3619,11 +3619,44 @@ def _xt_profile_rank(row):
     return (row["proficiency_status"] != "Lapsed", row["last_date_on_process"] or "")
 
 
-def _xt_shift_counts(conn, sources, process, shift, threshold_days, *, pct=None, fixed_target=0):
+def _xt_home_for(homes, process):
+    """A process's home department from xt_process_home_departments(),
+    whose keys are the stored function names: matched exactly, then
+    without case, and for Pack Singles by any of its four jobs."""
+    if not process or not homes:
+        return None
+    if process in homes:
+        return homes[process]
+    lowered = {k.strip().lower(): v for k, v in homes.items() if k}
+    names = list(xt_processes.SM_NAMES) if xt_processes.is_sm(process) else [process]
+    for name in names:
+        if name.strip().lower() in lowered:
+            return lowered[name.strip().lower()]
+    return None
+
+
+def _xt_qualification_mix(conn, home, sources, process, shift, profiles):
+    """Veterans against cross-trainees on one path and shift, counted on
+    qualifications only (11 Dec, the site's ask): the home team's people
+    trained on the process are veterans, everyone trained from the other
+    sources is a cross-trainee. A share, not a rate: it says how much of
+    the trained pool is the process's own team."""
+    if not home:
+        return {"vet_qualified": None, "ct_qualified": None, "vet_share": None}
+    home_emps = _xt_source_employees(conn, [home], shift)
+    vets = len(_xt_trained_profiles(conn, home_emps, process, shift))
+    cts = sum(1 for p in profiles if p["employee_login"] not in home_emps)
+    total = vets + cts
+    return {"vet_qualified": vets, "ct_qualified": cts,
+            "vet_share": round(vets / total, 3) if total else None}
+
+
+def _xt_shift_counts(conn, sources, process, shift, threshold_days, *, pct=None, fixed_target=0, home=None):
     source_emps = _xt_source_employees(conn, sources, shift) if sources else set()
     headcount = len(source_emps)
     target = round(headcount * pct) if pct is not None else fixed_target
     profiles = _xt_trained_profiles(conn, source_emps, process, shift)
+    mix = _xt_qualification_mix(conn, home, sources, process, shift, profiles)
     expiring_records = []
     for profile in profiles:
         _, days_until = compute_xt_expiry(profile["last_date_on_process"], profile["proficiency_status"], threshold_days)
@@ -3632,7 +3665,7 @@ def _xt_shift_counts(conn, sources, process, shift, threshold_days, *, pct=None,
                                      "days_until": days_until, "manager_login": profile["supervisor_login"],
                                      "hours_180": profile["hours_180"]})
     return {"headcount": headcount, "target": target, "actual": len(profiles), "pct": pct,
-            "gap": len(profiles) - target, "expiring_records": expiring_records}
+            "gap": len(profiles) - target, "expiring_records": expiring_records, **mix}
 
 
 def xt_rosters_if_worthwhile():
@@ -3768,6 +3801,7 @@ def get_internal_xt_overview():
     conn = get_db()
     threshold_days = get_xt_proficiency_expiry_days()
     out = {"Inbound": [], "Outbound": []}
+    homes = xt_process_home_departments()
     for r in rows:
         entry = {
             "key": f"internal_{r['id']}", "label": r["label"],
@@ -3779,6 +3813,7 @@ def get_internal_xt_overview():
             entry["shifts"][shift] = _xt_shift_counts(
                 conn, [r["source_dept"]] if r["source_dept"] else [], r["target_process"], shift,
                 threshold_days, fixed_target=r[f"target_{shift}"] or 0,
+                home=_xt_home_for(homes, r["target_process"]),
             )
         out.setdefault(r["direction"], []).append(entry)
     conn.close()
@@ -3993,6 +4028,7 @@ def get_xt_standards(scenario="general"):
     defs = get_xt_standard_defs(scenario)
     conn = get_db()
     threshold_days = get_xt_proficiency_expiry_days()
+    homes = xt_process_home_departments()
     out = []
     for std in defs:
         row = {
@@ -4003,7 +4039,8 @@ def get_xt_standards(scenario="general"):
         row["qualification_jobs"] = xt_processes.SM_JOBS if xt_processes.is_sm(std["target"]) else ()
         for shift in SHIFTS:
             row["shifts"][shift] = _xt_shift_counts(conn, std["source"], std["target"], shift,
-                                                    threshold_days, pct=std["pct"][shift])
+                                                    threshold_days, pct=std["pct"][shift],
+                                                    home=_xt_home_for(homes, std["target"]))
         out.append(row)
     conn.close()
     return out
@@ -11853,6 +11890,15 @@ def list_ops_plans():
         "FROM ops_plans ORDER BY plan_week DESC").fetchall()]
     conn.close()
     return rows
+
+
+def ops_plan_mark():
+    """Which plans are stored, as one value: part of the prepared data's
+    cache key, so an upload or a delete is read on the next page."""
+    conn = get_db()
+    rows = conn.execute("SELECT plan_week, uploaded_at FROM ops_plans ORDER BY plan_week").fetchall()
+    conn.close()
+    return tuple((r["plan_week"], r["uploaded_at"]) for r in rows)
 
 
 def delete_ops_plan(plan_week):
