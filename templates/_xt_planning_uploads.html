@@ -43,10 +43,10 @@
       <div class="xp-what">
         <strong>Weekly operations plan</strong> <span class="xi-dim">GalaxyBI · Online Print File EU (PDF)</span>
         <span class="xp-source">Not FCLM</span>
-        <span>Each department's planned units a weekday, this week and the six after, and the rate it plans every
-          process path at. The Cross Learning Model learns each process's share of it, tests that against the
-          weeks already past, and sizes the coming weeks' cross-training from it. Upload this week's, and earlier
-          weeks' too: several files at once. A plan for a week already loaded replaces it. <em>Per week.</em></span>
+        <span>Each department's planned units a weekday and the rate it plans every process path at. The
+          Cross Learning Model's quarter review sets the units planned beside what was processed when it judges a
+          finished quarter; nothing is forecast from it. Upload each week's, earlier weeks' too: several files at
+          once. A plan for a week already loaded replaces it. <em>Per week.</em></span>
         <span class="xp-state {{ 'is-loaded' if ops_plans else 'is-missing' }}">
           {% if ops_plans %}{{ ops_plans | length }} week{{ '' if ops_plans | length == 1 else 's' }}, {{ ops_plans[-1].plan_week }} to {{ ops_plans[0].plan_week }}{% else %}Not loaded yet{% endif %}
         </span>

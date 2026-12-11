@@ -560,25 +560,28 @@ GalaxyBI's weekly plan print ("Online Print File EU", PDF; SCN2's wk49,
 - A path's department is where the rate pages print it (above "IB Total"
   is IB, and so on). Plan and FCLM names meet on `path_key`: per-word
   plurals dropped, plus `PATH_ALIASES` (Chuting = Pack Chuting).
-- **The forecast** (`xt_planning.plan_forecast` / `plan_outlook` /
-  `plan_for_cell`):
-  - A process's units are its learnt share of its department's planned
-    Assignments, per weekday. The share carries both the flow split and
-    the plan's habitual bias.
-  - Leave-one-week-out over uploaded weeks tests that against past
-    weekdays alone, and the forecast uses whichever was closer. With one
-    past week it is untested and says so.
-  - Capped at the machines' capacity: volume a line cannot take needs
-    no people.
-  - People needed at the veterans' pace, against the team's usual people
-    there (`labour_balance`).
-  - The pool is the plan's busiest shortfall over the sources'
-    availability, as in `balance_for_cell`. Targets above or below it are
-    stated.
-  - It goes to the evidence, the workspace ("Weekly plan ahead"), the
-    `_xt_plan_outlook.html` table and LDOC's payload (`weekly_plan_ahead`).
-- Only the sections in `db.OPS_PLAN_SECTIONS` are loaded per page. The
-  prepared-data key carries `ops_plan_mark()`.
+- **No forecasting** (11 Dec, the site's call: it has teams that forecast).
+  A forward forecast from the plan was built on 10 Dec and removed. The
+  learnt forecast no longer goes in LDOC's predict payload either, and
+  LDOC is told targets rest on what happened. Week to week, targets rest on
+  the last eight weeks: the window proficiency rests on (20 h in 60 days,
+  `PROFICIENCY_HOURS`).
+- **Quarter review** (`xt_planning.quarter_review`, `/model/quarter-review`,
+  `_xt_quarter_review.html` under the workspace). Once a quarter is done,
+  a manager builds it, and it is stored in `xt_quarter_reviews` (8 kept).
+  - Each workspace standard gets the receiving team's busy-shift shortfall
+    at its veterans' pace on the quarter's days. That is `labour_balance`
+    with `keep_day`, once on planned work (`measure="demand"`) and once on
+    processed (`"units"`).
+  - It also gets the cross-trainees that cover it (`balance_for_cell`).
+  - The recommendation is the planned-work pool: a plan missed for want
+    of people understates the need. Within the band it is `keep`.
+  - Machine-capped shifts count only what shipped.
+  - The uploaded plans' department Assignments sit beside what that
+    department's LDIS processes processed (`_plan_vs_processed`).
+  - Its prepared data is built once in the request and dropped, never put
+    in `_XT_PREP_CACHE`. `load_planning_data(with_plan=True)` is the only
+    caller that reads the plans.
 - `perf/test_ops_plan.py` prints its own PDFs. `LDIS_PLAN_PDF` points it
   at a real print, which is never committed.
 

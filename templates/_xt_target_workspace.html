@@ -168,10 +168,6 @@
         <h4 class="xtw-alt-title">Labour balance</h4>
         <ul class="xtw-summary">{% for line in e.get('balance_lines') %}<li>{{ line }}</li>{% endfor %}</ul>
         {% endif %}
-        {% if e.get('plan_lines') %}
-        <h4 class="xtw-alt-title">Weekly plan ahead</h4>
-        <ul class="xtw-summary">{% for line in e.get('plan_lines') %}<li>{{ line }}</li>{% endfor %}</ul>
-        {% endif %}
         {% if e.get('alternatives') %}
         <h4 class="xtw-alt-title">Other sources on the same side</h4>
         <div class="xtw-table-scroll" tabindex="0" aria-label="Other sources compared">
@@ -210,5 +206,6 @@
     {% endif %}
   </div>
 </section>
-{% with v = {'balance': w.balance, 'plan_outlook': w.plan_outlook} %}{% include "_xt_balance.html" %}{% include "_xt_plan_outlook.html" %}{% endwith %}
+{% with v = {'balance': w.balance} %}{% include "_xt_balance.html" %}{% endwith %}
+{% with q = w.quarters %}{% include "_xt_quarter_review.html" %}{% endwith %}
 <script defer src="{{ asset('xt_targets.js') }}"></script>

@@ -1,10 +1,11 @@
-"""The weekly operations plan: reading GalaxyBI's PDF print, storing it per
-week, and the forecast the Cross Learning Model makes from it.
+"""The weekly operations plan and the quarter review: reading GalaxyBI's PDF
+print, storing it per week, and the target per standard a finished
+quarter gives (no forecasting: the site has teams for that, 11 Dec).
 
 The plans are invented and printed here as PDFs with the same layout as
 SCN2's wk49 (10 Dec): a title page, department pages of weekday rows, and
 rate pages whose columns are actuals, averages and the forecast. The
-forecast is tested on a site small enough to work out on paper: Receive
+quarter review is tested on a site small enough to work out on paper: Receive
 owns Stow with 16 veterans at 100 an hour on a 10-hour shift, so 16,000
 units a shift is what it can do alone; Pack has 30 people and lends.
 
@@ -187,131 +188,108 @@ check("names meet across the plan and FCLM ('Chutings - Total', 'Chuting', 'V-Re
       and ops_plan.path_key("Sort-Flow") == ops_plan.path_key("Flow Sort - Total"))
 
 
-# -- 3. The forecast ----------------------------------------------------------------
-print("3. The forecast")
-START = date(2026, 11, 1)          # a Sunday; four weeks of history with plans
-TODAY = date(2026, 11, 29)
-WEEKLY = {0: 1.0, 1: 1.6, 2: 0.7, 3: 1.3, 4: 1.25, 5: 1.0}
+# -- 3. The quarter, looked back on ---------------------------------------------------
+print("3. The quarter review")
+Q_START, Q_END = date(2026, 7, 1), date(2026, 9, 30)
 
 
 def busy(d):
-    """The IB plan: weekly volume moving a lot between weeks, so a weekday
-    alone cannot predict it; the week after TODAY is the busiest."""
-    return 3_000_000 * WEEKLY.get((d - START).days // 7, 1.0) * (1.0 if d.weekday() < 5 else 0.5)
+    """IB's planned units a day in the plans printed for the quarter."""
+    return 4_000_000.0 if d.weekday() == 4 else 3_200_000.0
 
 
-def plan_world(actual=lambda d, a: 0.004 * a, plans=(0, 1, 2, 3, 4), capacity=None, today=TODAY):
-    """Stow's units each past day are `actual(day, plan units)`; vets do
-    them at 100 an hour. Plans are uploaded for the weeks listed."""
-    rows = [ops_plan.parse_plan_text(ops_plan.pdf_text_pages(plan_pdf(START + timedelta(weeks=k), busy)))
-            for k in plans]
-    plan = ops_plan.plan_inputs(rows)
+def quarter_world(friday_plan=20000, friday_done=18000, capacity=None, xt_on_friday=0):
+    """Q3 2026. Receive owns Stow: 16 veterans at 100 an hour, 10-hour
+    shifts. Stow is planned 16,000 a day (the 16 do it) and `friday_plan`
+    on Fridays, of which `friday_done` was processed. Pack has 30 people
+    and needs 20 for its own work, so 10 can lend. October, after the
+    quarter, plans 40,000 a day: a review of Q3 must not see it."""
+    plans = [ops_plan.parse_plan_text(ops_plan.pdf_text_pages(plan_pdf(Q_START - timedelta(days=3) + timedelta(weeks=k), busy)))
+             for k in (0, 6)]
+    plan = ops_plan.plan_inputs(plans)
     plan["paths"] = {"Stow": ["Stow"]}
     hours, roster, cal, pday, aday, streams = [], [], [], [], [], []
     for dept, proc, n in (("Receive", "Stow", 16), ("Pack", "Pack", 30)):
         for i in range(n):
-            login = f"zop_{dept.lower()}{i}"
-            roster.append({"employee_login": login, "shift_pattern": "OPL", "shift": "early"})
+            login = f"zqr_{dept.lower()}{i}"
+            roster.append({"employee_login": login, "shift_pattern": "QRV", "shift": "early"})
             hours.append({"employee_login": login, "fclm_mapped": dept, "merged_function": proc,
-                          "trained_status": "Trained", "shift_pattern": "OPL", "shift": "early"})
-    for k in range(6 * 7):
-        d = START + timedelta(days=k)
+                          "trained_status": "Trained", "shift_pattern": "QRV", "shift": "early"})
+    d = Q_START
+    while d <= date(2026, 10, 31):
         ds = d.isoformat()
-        cal.append({"shift_code": "OPL", "side": "IB", "shift": "early", "work_date": ds, "hours": 10.0, "pattern": "Day"})
-        if d >= today:
-            continue
-        stow = actual(d, busy(d))
-        pday.append({"work_date": ds, "shift": "early", "process": "Stow", "department": "Receive", "units": stow,
-                     "hours": stow / 100, "plan_units": stow, "plan_rate": 100})
+        cal.append({"shift_code": "QRV", "side": "IB", "shift": "early", "work_date": ds, "hours": 10.0, "pattern": "Day"})
+        friday = d.weekday() == 4
+        planned = 40000 if d > Q_END else (friday_plan if friday else 16000)
+        done = 40000 if d > Q_END else (friday_done if friday else 16000)
+        pday.append({"work_date": ds, "shift": "early", "process": "Stow", "department": "Receive", "units": done,
+                     "hours": done / 100, "plan_units": planned, "plan_rate": 100})
         streams.append({"work_date": ds, "shift": "early", "process_name": "Stow Line", "function_name": "Stow Each",
-                        "process": "Stow", "units": stow})
+                        "process": "Stow", "units": done})
         pday.append({"work_date": ds, "shift": "early", "process": "Pack", "department": "Pack", "units": 20000,
                      "hours": 200, "plan_units": 20000, "plan_rate": 100})
+        lent = xt_on_friday if friday else 0
+        vet_units = done - lent * 1000
         for i in range(16):
-            aday.append({"work_date": ds, "shift": "early", "employee_login": f"zop_receive{i}", "process": "Stow",
-                         "units": stow / 16, "hours": stow / 16 / 100})
+            aday.append({"work_date": ds, "shift": "early", "employee_login": f"zqr_receive{i}", "process": "Stow",
+                         "units": vet_units / 16, "hours": vet_units / 16 / 100})
         for i in range(30):
-            aday.append({"work_date": ds, "shift": "early", "employee_login": f"zop_pack{i}",
-                         "process": "Pack" if i < 20 else "Indirect", "units": 1000 if i < 20 else 0, "hours": 10})
+            proc = "Stow" if i < lent else ("Pack" if i < lent + 20 else "Indirect")
+            aday.append({"work_date": ds, "shift": "early", "employee_login": f"zqr_pack{i}", "process": proc,
+                         "units": 0 if proc == "Indirect" else 1000, "hours": 10})
+        d += timedelta(days=1)
     return X.Prepared({"roster": roster, "hours": hours, "calendar": cal, "process_day": pday, "associate_day": aday,
                        "capacity": {"lines": capacity, "share": 85, "streams": streams} if capacity else None,
-                       "plan": plan}, today=today, window_weeks=8)
+                       "plan": plan}, today=date(2026, 11, 1), window_weeks=20)
 
 
 SETTINGS = {"absence_pct": 0}
-PATH = [{"process": "Stow", "shift": "early", "target": 4, "source_departments": ["Pack"], "label": "Pack to Stow"}]
 
 
-def stow_cell(prep, target=4):
-    return X.evaluate(prep, [dict(PATH[0], target=target)], SETTINGS)["cells"][("Stow", "early")]
+def review(prep, target):
+    path = {"process": "Stow", "shift": "early", "target": target, "source_departments": ["Pack"], "label": "Pack to Stow"}
+    return X.quarter_review(prep, [path], Q_START, Q_END, SETTINGS)
 
 
-prep = plan_world()
-f = X.plan_forecast(prep, "stow")
-check("Stow is read as inbound, from where the plan prints it", f and f["side"] == "IB", f and f["side"])
-check("where Stow follows the plan, the plan wins and its record says so: 0% off over 4 weeks, past weekdays far off",
-      f["method"] == "plan" and f["plan_error"] == 0 and f["history_error"] > 0.15 and f["weeks_tested"] == 4,
-      {k: f[k] for k in ("method", "plan_error", "history_error", "weeks_tested")})
-check("its learnt share is what Stow carried of IB's plan (0.4%)", abs(f["share"] - 0.004) < 1e-9, f["share"])
-monday = next(x for x in f["ahead"] if x["day"] == "2026-11-30")
-check("the busy week ahead: Monday 30 Nov is 0.4% of 3.75M = 15,000 units",
-      abs(monday["units"] - 15000) < 1, monday)
-check("the plan's rate for the path comes with it", f["plan_rate"] == 150.0, f["plan_rate"])
-outlook = X.plan_outlook(prep, SETTINGS)
-o = outlook[("receive", "early")]
-check("Receive would need 15 on the plan's busiest weekday, 16 there: no shortfall",
-      o["busiest"]["needed"] == 15.0 and o["available"] == 16 and o["short_days"] == 0, o["busiest"])
-check("the forecast runs to the plans' last day ahead (the latest plan's seventh week)",
-      o["last_day"] == "2027-01-16", o["last_day"])
-
-WEEKLY[4] = 1.8
-prep = plan_world()
-o = X.plan_outlook(prep, SETTINGS)[("receive", "early")]
-check("a plan of 5.4M on a weekday: 21.6 people needed, 16 there, short 5.6",
-      o["busiest"]["needed"] == 21.6 and o["short_high"] == 5.6 and o["short_days"] > 0, o["busiest"])
-cell = stow_cell(prep)
-check("the standard's evidence carries the plan: a pool of 6 covers the busy days",
-      cell["plan"] and cell["plan"]["pool"] == 6 and any("A pool of 6 covers it" in x for x in cell["evidence"]),
-      [x for x in cell["evidence"] if "plan" in x])
-check("and the plan's record: within 0% over 4 weeks, past weekdays alone further off",
-      any("within 0% over 4 uploaded weeks" in x for x in cell["evidence"]), cell["evidence"][-4:])
-check("a target of 4 is below what the plan's busy days call for",
-      cell["plan"]["below_plan"] and any("below the 6 the plan's busy days call for" in x for x in cell["evidence"]))
-big = stow_cell(prep, target=20)
-check("a target of 20 is above it", big["plan"]["above_plan"]
-      and any("above what the plan's volume calls for" in x for x in big["evidence"]))
-check("the plan's rate is set beside the veterans' own",
-      any("plan rates it at 150 units an hour; its veterans do 100" in x for x in cell["evidence"]))
-
-noisy = plan_world(actual=lambda d, a: 14000.0 if d.weekday() < 5 else 7000.0)
-f = X.plan_forecast(noisy, "stow")
-check("where Stow does not follow the plan, past weekdays win, and the forecast says so",
-      f["method"] == "history" and f["history_error"] == 0 and f["plan_error"] > 0,
-      {k: f[k] for k in ("method", "plan_error", "history_error")})
-cell = stow_cell(noisy)
-check("in the evidence too", any("Past weekdays called this process's days better" in x for x in cell["evidence"]))
-
-one = plan_world(plans=(3, 4))
-f = X.plan_forecast(one, "stow")
-check("with one past week of plans there is nothing to test: the plan is used, untested",
-      f["method"] == "plan" and f["plan_error"] is None and f["weeks_tested"] == 0, f and {k: f[k] for k in ("method", "plan_error")})
-check("and the evidence asks for earlier weeks' plans",
-      any("uploading earlier weeks' plans tests it" in x for x in stow_cell(one)["evidence"]))
-
-line = X.parse_capacity("Stow Line / Stow Each = 1800")[0]
-capped = plan_world(capacity=line)
-o = X.plan_outlook(capped, SETTINGS)[("receive", "early")]
-check("a plan above the machines' capacity counts only what the line can take (1,800 x 85% x 10 h = 15,300)",
-      o["busiest"]["units"] == 15300 and o["busiest"]["capped"] == ["Stow"], o["busiest"])
-check("so no shortfall is read from volume the line cannot run",
-      o["short_days"] == 0 and any("more than the machines can take" in x for x in stow_cell(capped)["evidence"]))
-
-check("without a plan there is no outlook", X.plan_outlook(X.Prepared({"roster": [], "hours": []}), SETTINGS) == {})
-bare = plan_world()
-bare.plan = None
-bare.__dict__.pop("_plan_outlook", None)
-check("a site with no plan loaded gets no plan line", stow_cell(bare)["plan"] is None
-      and not any("uploaded plan" in x for x in stow_cell(bare)["evidence"]))
+check("quarters: Q4 2026 runs Oct 1 to Dec 31, and the finished ones before 11 Dec are Q3, Q2, Q1, Q4 2025",
+      X.quarter_of(date(2026, 12, 11))[1:] == (date(2026, 10, 1), date(2026, 12, 31))
+      and [q[0] for q in X.last_quarters(date(2026, 12, 11))] == ["2026 Q3", "2026 Q2", "2026 Q1", "2025 Q4"])
+prep = quarter_world()
+q = review(prep, 20)
+r = q["rows"][0]
+check("Fridays planned 20,000 against 16 veterans at 100 an hour: short 4 on the busy shifts, 4 cross-trainees cover it",
+      r["pool_planned"] == 4 and r["short_busy"] == 4 and r["short_days"] == 13, r)
+check("on the work processed (18,000) it would be 2, and that is said beside it",
+      r["pool_processed"] == 2 and "On the work processed alone it would be 2" in r["reason"], r["reason"])
+check("a target of 20 is lowered to 4: more puts cross-trainees on veterans' work",
+      r["verdict"] == "decrease" and r["recommended"] == 4 and "lower it to 4" in r["reason"], r["reason"])
+check("the review covers the quarter only: October's 40,000 a day is not in it",
+      q["start"] == "2026-07-01" and q["end"] == "2026-09-30" and r["days"] == 92 and q["days_with_volume"] == 92,
+      (r["days"], q["days_with_volume"]))
+check("a target of 3, within the band of 4, is kept", review(prep, 3)["rows"][0]["verdict"] == "keep")
+low = review(prep, 1)["rows"][0]
+check("a target of 1 is raised to 4, and says the busy shifts were short",
+      low["verdict"] == "increase" and low["recommended"] == 4 and "raise it to 4" in low["reason"], low["reason"])
+check("the veteran share comes with it", r["veteran_share"] == 1.0 and "veteran share 100%" in r["reason"])
+mixed = review(quarter_world(xt_on_friday=2), 20)["rows"][0]
+check("cross-trainees on Stow lower the veteran share it reports", mixed["veteran_share"] < 1.0, mixed["veteran_share"])
+calm = review(quarter_world(friday_plan=16000, friday_done=16000), 6)["rows"][0]
+check("a quarter the veterans covered every shift: no cross-trainees for volume, the target comes down to 0",
+      calm["pool_planned"] == 0 and calm["verdict"] == "decrease" and "covered absence, not volume" in calm["reason"],
+      calm)
+capped = review(quarter_world(friday_plan=30000, capacity=X.parse_capacity("Stow Line / Stow Each = 1800")[0]), 20)["rows"][0]
+check("a Friday the machines capped asks only for the work that shipped (18,000: 2, not 14)",
+      capped["pool_planned"] == 2, capped)
+deps = q["departments"]
+check("the weekly plans in the quarter: IB planned beside what its LDIS processes processed",
+      deps and deps[0]["department"] == "IB" and deps[0]["processes"] == ["Stow"] and deps[0]["processed"] > 0
+      and deps[0]["planned"] > deps[0]["processed"], deps)
+none = X.quarter_review(prep, [{"process": "Nothing", "shift": "early", "target": 5, "source_departments": ["Pack"]}],
+                        Q_START, Q_END, SETTINGS)["rows"][0]
+check("a standard with no volume in the quarter gets no recommendation, and says why",
+      none["verdict"] == "no_data" and none["recommended"] is None and none["reason"], none)
+check("the replay no longer forecasts: no plan forecast in xt_planning",
+      not any(hasattr(X, n) for n in ("plan_forecast", "plan_outlook", "plan_for_cell")))
 
 # -- 4. Stored per week ----------------------------------------------------------------
 print("4. Storing plans")
@@ -333,13 +311,13 @@ inputs = db.ops_plan_inputs()
 check("read back: the replaced plan's figures, the departments, and the paths from the stream map",
       inputs["days"]["IB"]["2026-11-30"]["assign"] == 1.0 and inputs["sides"].get("stow") == "IB"
       and isinstance(inputs.get("paths"), dict), inputs["days"]["IB"].get("2026-11-30"))
-mark = db.ops_plan_mark()
 db.delete_ops_plan("2026-11-22")
-check("removing a plan removes its figures and moves the cache mark",
-      [x["plan_week"] for x in db.list_ops_plans()] == ["2026-11-29"] and db.ops_plan_mark() != mark)
-check("the planning data carries the plan", db.load_planning_data()["plan"]["weeks"] == ["2026-11-29"])
+check("removing a plan removes its figures", [x["plan_week"] for x in db.list_ops_plans()] == ["2026-11-29"])
+check("the quarter review's planning data carries the plan",
+      db.load_planning_data(with_plan=True)["plan"]["weeks"] == ["2026-11-29"])
+check("the week-to-week page's does not: it never reads the plans", db.load_planning_data()["plan"] is None)
 db.delete_ops_plan("2026-11-29")
-check("and with none stored, nothing", db.load_planning_data()["plan"] is None)
+check("and with none stored, nothing", db.load_planning_data(with_plan=True)["plan"] is None)
 
 # -- 5. Through the page ----------------------------------------------------------------
 print("5. Upload and the page")
@@ -359,8 +337,6 @@ check("a plan for another site is loaded but called out", "wk48.pdf is a plan fo
 check("Data Upload lists the plans with a remove button", 'id="ops-plans"' in html and "2 weeks, 2026-11-22 to 2026-11-29" in html)
 resp = c.post("/ld-management/cross-training/ops-plan/delete", data={"plan_week": "2026-11-22"}, follow_redirects=True)
 check("a plan can be removed from the page", [x["plan_week"] for x in db.list_ops_plans()] == ["2026-11-29"])
-check("an uploaded plan reaches the prepared data (and the cache key moves with it)",
-      application._xt_prepared(False, 8, [], 9.5)[0].plan is not None)
 viewer = application.application.test_client()
 with viewer.session_transaction() as s:
     s["login"], s["role"], s["auth_source"], s["site"] = "someone", "am", "manual", SITE
@@ -368,16 +344,37 @@ resp = viewer.post("/ld-management/cross-training/ops-plan/upload",
                    data={"file": [(_io.BytesIO(plan_pdf(W, busy)), "wk49.pdf")]}, content_type="multipart/form-data")
 check("only the L&D tier uploads plans", resp.status_code in (302, 403) and len(db.list_ops_plans()) == 1, resp.status_code)
 
-prep = plan_world()
-table = application._xt_plan_table(prep, SETTINGS)
+# The review built through the page, on the scratch site (no FCLM there).
+db.set_app_setting("xt_quarter_reviews", "{}", "test")
+label = X.last_quarters(date.today())[0][0]
+resp = c.post("/ld-management/cross-training/model/quarter-review", data={"quarter": label}, follow_redirects=True)
+stored = application._json_setting("xt_quarter_reviews")
+check("a finished quarter's review is built and stored", resp.status_code == 200 and label in stored
+      and stored[label]["built_by"] == "admin", list(stored))
+check("and says how many of its days FCLM covers", f"{label} reviewed on 0 days of FCLM" in resp.get_data(as_text=True))
+resp = c.post("/ld-management/cross-training/model/quarter-review", data={"quarter": "2099 Q1"}, follow_redirects=True)
+check("a quarter not yet finished is refused", "Choose a quarter that has finished" in resp.get_data(as_text=True))
+resp = viewer.post("/ld-management/cross-training/model/quarter-review", data={"quarter": label})
+check("only managers of the standards build one", resp.status_code in (302, 403), resp.status_code)
+stored[label]["rows"] = [{"process": "Stow", "label": "Pack to Stow", "shift": "early", "target": 20, "recommended": 4,
+                          "verdict": "decrease", "pool_processed": 2, "short_days": 13, "days": 92,
+                          "veteran_share": 1.0, "reason": "lower it to 4."},
+                         {"process": "Nothing", "label": "Nowhere", "shift": "late", "target": 5, "verdict": "no_data",
+                          "recommended": None, "days": 0, "reason": "No volume for this process on the quarter's shifts."}]
 with application.application.test_request_context():
-    out = application.render_template("_xt_plan_outlook.html", v={"plan_outlook": table})
-check("the outlook table: each team's busiest planned shift, people needed against there, and the forecast's record",
-      "Weekly plan ahead" in out and "Receive" in out and "21.6" in out and "0% / " in out, out[:300])
-check("LDOC is told how to use the plan", "weekly_plan_ahead" in application.LABOUR_STRATEGY
-      and "machines' capacity" in application.LABOUR_STRATEGY)
+    out = application.render_template("_xt_quarter_review.html", q={"available": [label], "reviews": [
+        dict(stored[label], label=label)]})
+check("the panel shows each standard's target, the recommendation and why",
+      "Quarter review" in out and "Pack to Stow" in out and "<strong>4</strong> · decrease" in out
+      and "lower it to 4." in out, out[:400])
+check("and a standard with nothing to judge in the quarter shows why, without breaking the panel",
+      "No volume for this process on the quarter" in out)
+check("LDOC is told targets rest on history, not forecasts",
+      "never on forecast volume" in application.LABOUR_STRATEGY and "20 hours in 60 days" in application.LABOUR_STRATEGY)
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "application.py")).read()
-check("and the plan goes in the predict payload", '"weekly_plan_ahead": c.get("plan")' in src)
+check("and the predict payload carries no volume forecast",
+      "units_a_day_next_4_weeks" not in src and "weekly_plan_ahead" not in src)
+db.set_app_setting("xt_quarter_reviews", "{}", "test")
 
 for p0 in db.list_ops_plans():
     db.delete_ops_plan(p0["plan_week"])

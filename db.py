@@ -11846,15 +11846,6 @@ def store_ops_plan(parsed, file_name, uploaded_by=None):
             "other_site": site if site and site.upper() != get_current_site().upper() else None}
 
 
-def ops_plan_mark():
-    """Changes whenever a plan is uploaded or removed: part of the
-    prepared-data key, so every worker sees a new plan."""
-    conn = get_db()
-    row = conn.execute("SELECT COUNT(*) AS n, MAX(uploaded_at) AS ts FROM ops_plans").fetchone()
-    conn.close()
-    return (row["n"], row["ts"])
-
-
 def list_ops_plans():
     conn = get_db()
     rows = [dict(r) for r in conn.execute(
@@ -11872,13 +11863,13 @@ def delete_ops_plan(plan_week):
     conn.close()
 
 
-# The plan sections the replay reads. The rest (headcount flow, backlog,
-# flow percentages…) are stored for the record but not loaded per page.
+# The plan sections the quarter review reads. The rest (headcount flow,
+# backlog, flow percentages…) are stored for the record.
 OPS_PLAN_SECTIONS = ("IB HQ", "OB HQ", "DA HQ", "VRET HQ", "CRET HQ", "Undiluted Rates by Path")
 
 
 def ops_plan_inputs():
-    """The stored plans as the replay reads them (ops_plan.plan_inputs),
+    """The stored plans as the quarter review reads them (ops_plan.plan_inputs),
     with which FCLM process paths each LDIS process is made of, from the
     stream map as stored — read raw, since get_fclm_streams() seeds and
     renames and a page load must never set that off."""
@@ -11907,7 +11898,7 @@ def ops_plan_inputs():
     return out
 
 
-def load_planning_data(since=None, capacity=None):
+def load_planning_data(since=None, capacity=None, with_plan=False):
     """Everything the standards evaluation reads, as plain rows. The
     evaluation itself (xt_planning.py) is pure arithmetic over these, so
     the in-memory sample and a site's real tables go through one path.
@@ -11939,7 +11930,8 @@ def load_planning_data(since=None, capacity=None):
             "owner_overrides": owners if isinstance(owners, dict) else {},
             "capacity": (dict(capacity, streams=fclm_capacity_streams(since))
                          if capacity and capacity.get("lines") else None),
-            "plan": ops_plan_inputs()}
+            # The weekly operations plans: read only by the quarter review.
+            "plan": ops_plan_inputs() if with_plan else None}
 
 
 def fclm_capacity_streams(since=None):

@@ -1,0 +1,46 @@
+{#- The quarter, looked back on (xt_planning.quarter_review): once a quarter
+    is done, a target for every standard from the work planned and
+    processed in it, at the receiving team's veterans' own pace, and no
+    more cross-trainees than its busy shifts needed — so the veteran share
+    stays high. Built on request and stored; never a forecast. -#}
+{% if q %}
+<details class="xs-card xs-balance" id="xs-quarter" {{ 'open' if q.reviews }}>
+  <summary><h3>Quarter review</h3>
+    <span class="xs-sub">A target per standard for a finished quarter, from the work planned and processed in it.</span></summary>
+  <p class="xs-sub">Week to week the targets above rest on the last eight weeks, the window proficiency rests on
+    (20 hours in 60 days). When a quarter is done, this judges it whole: on each standard's shift, how many people its
+    team was short at its veterans' own pace on its busy shifts, and the cross-trainees from its sources that cover
+    that, and no more. Recommended on the work planned (a plan missed for want of people understates the need on
+    what was processed); the processed figure is beside it. Shifts the machines capped count as met.</p>
+  <form method="POST" action="{{ url_for('xt_quarter_review_build') }}" class="xs-quarter-form">
+    <label>Quarter <select name="quarter">{% for label in q.available %}<option>{{ label }}</option>{% endfor %}</select></label>
+    <button class="btn btn-gold btn-sm" type="submit">Build review</button>
+  </form>
+  {% for r in q.reviews %}
+  <h4 class="xtw-alt-title">{{ r.label }} · {{ r.start }} to {{ r.end }}</h4>
+  <p class="xs-sub">{{ r.days_with_volume }} of {{ r.days }} days with FCLM volume · built {{ r.built_at[:10] }}{% if r.built_by %} by {{ r.built_by }}{% endif %}{% if r.days_with_volume < r.days * 0.8 %} · part of the quarter has no FCLM history, so it rests on less{% endif %}</p>
+  <div class="dash-table-scroll">
+    <table class="xm-table xs-balance-table">
+      <thead><tr><th scope="col">Standard</th><th scope="col">Shift</th><th scope="col" class="num">Target</th>
+        <th scope="col" class="num">Recommended</th><th scope="col" class="num">On work processed</th>
+        <th scope="col" class="num">Short shifts</th><th scope="col" class="num">Veteran share</th><th scope="col">Why</th></tr></thead>
+      <tbody>
+        {% for x in r.rows %}
+        <tr><th scope="row">{{ x.label or x.process }}</th><td>{{ x.shift | capitalize }}</td>
+          <td class="num">{{ x.target }}</td>
+          <td class="num">{% if x.get('recommended') is none %}—{% elif x.verdict == 'keep' %}{{ x.recommended }} · keep{% else %}<strong>{{ x.recommended }}</strong> · {{ x.verdict }}{% endif %}</td>
+          <td class="num">{{ x.get('pool_processed') if x.get('pool_processed') is not none else '—' }}</td>
+          <td class="num">{% if x.get('recommended') is not none %}{{ x.get('short_days') }} of {{ x.days }}{% else %}—{% endif %}</td>
+          <td class="num">{{ ((x.veteran_share * 100) | round | int ~ '%') if x.get('veteran_share') is not none else '—' }}</td>
+          <td>{{ x.reason }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if r.departments %}
+  <p class="xs-sub">Weekly operations plans in the quarter:
+    {% for d in r.departments %}{{ d.department }} planned {{ '{:,}'.format(d.planned) }} units over {{ d.days }} days, its LDIS processes processed {{ '{:,}'.format(d.processed) }}{{ '; ' if not loop.last else '.' }}{% endfor %}</p>
+  {% endif %}
+  {% endfor %}
+</details>
+{% endif %}

@@ -5424,8 +5424,7 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
     capacity = {"lines": settings["capacity"], "share": settings["capacity_share"]}
     key = (db.get_current_site(), bool(sample), weeks, newest, date.today().isoformat(),
            hash(fingerprint), shift_hours, context, fclm_point, combine_sm,
-           repr((settings["capacity_text"], settings["capacity_share"])),
-           None if sample else db.ops_plan_mark())
+           repr((settings["capacity_text"], settings["capacity_share"])))
     entry = _XT_PREP_CACHE.get(key)
     if entry is None:
         if sample:
@@ -5452,28 +5451,16 @@ def _xt_prepared(sample, weeks, paths, shift_hours, *, combine_sm=False):
     return entry
 
 
-def _xt_plan_table(prep, settings):
-    """The uploaded weekly plan's days ahead, department by department:
-    the rows of the plan outlook table, or None where no plan is loaded."""
-    outlook = xt_planning.plan_outlook(prep, settings)
-    if not outlook:
-        return None
-    rows = []
-    for o in outlook.values():
-        methods = [f for f in o["processes"].values()]
-        tested = [f for f in methods if f["plan_error"] is not None]
-        rows.append({k: o[k] for k in ("department", "shift", "available", "short_days", "short_high",
-                                       "spare_quiet", "first_day", "last_day")}
-                    | {"days": len(o["days"]), "busiest": o["busiest"],
-                       "capped_days": sum(1 for x in o["days"] if x["capped"]),
-                       "processes": sorted(o["processes"]),
-                       "method": ("plan" if all(f["method"] == "plan" for f in methods) else
-                                  "history" if all(f["method"] == "history" for f in methods) else "mixed"),
-                       "plan_error": (round(sum(f["plan_error"] for f in tested) / len(tested), 3) if tested else None),
-                       "history_error": (round(sum(f["history_error"] for f in tested) / len(tested), 3)
-                                         if tested else None)})
-    rows.sort(key=lambda r: (r["department"].lower(), xt_planning.SHIFTS.index(r["shift"])))
-    return {"rows": rows, "weeks": prep.plan.get("weeks") or []}
+# Quarter reviews kept: two years is enough to see a standard move.
+XT_QUARTER_REVIEWS_KEPT = 8
+
+
+def _xt_quarter_reviews():
+    """The finished quarters a review can be built for, and the reviews
+    built, newest first."""
+    stored = _json_setting("xt_quarter_reviews")
+    return {"available": [q[0] for q in xt_planning.last_quarters(date.today(), 4)],
+            "reviews": [dict(v, label=k) for k, v in sorted(stored.items(), reverse=True)]}
 
 
 def _xt_pct_note(cell):
@@ -5640,7 +5627,6 @@ def build_standards_view(scenario="general", include_history=False):
     view["balance"] = sorted(({k: v for k, v in b.items() if not k.startswith("_")}
                               for b in xt_planning.labour_balance(prep, settings).values()),
                              key=lambda b: (b["department"].lower(), xt_planning.SHIFTS.index(b["shift"])))
-    view["plan_outlook"] = _xt_plan_table(prep, settings)
     # A policy naming a process or department the data does not have is
     # doing nothing; the configuration says so instead of letting it pass.
     view["unmatched_policies"] = xt_planning.unmatched_policies(prep, settings["policies"])
@@ -5765,10 +5751,9 @@ LABOUR_STRATEGY = (
     "assumption your pick rests on. Where the data cannot settle it (\"data_needed\": in peak, shifts that missed "
     "plan may have been capped by the building, CPT or volume that did not arrive, not by labour), say which data "
     "would. Shifts the machines capped (\"shifts_capped_by_machines\": the pack lines ran at their maximum) were "
-    "already met: more people would not have moved more through them. Where a weekly operations plan is uploaded "
-    "(\"weekly_plan_ahead\"), it is the volume coming: size the pool for its busy days the same way (pool), trust "
-    "it as far as its record says (plan_error against history_error over weeks_tested; with none tested, say the "
-    "forecast is untested), and never count volume above the machines' capacity as needing people.")
+    "already met: more people would not have moved more through them."
+    " Targets rest on what happened, never on forecast volume: the site has teams that forecast. "
+    "The replay window is the last eight weeks, the window proficiency rests on (20 hours in 60 days).")
 
 
 XT_LABOUR_PROMPT = """Review one fulfilment-centre cross-training standard. Select one of
@@ -5894,7 +5879,6 @@ def _xt_target_workspace(scenario, args):
         # busy-day shortfall against who SSPOT rostered, what its sources
         # had spare on those days, and whether the target is overcapacity.
         balance = xt_planning.labour_balance(prep, settings)
-        outlook = xt_planning.plan_outlook(prep, settings)
         for group in groups.values():
             for p in group:
                 peers = {d for other in group if other["path_id"] != p["path_id"] for d in other["source_keys"]}
@@ -5905,13 +5889,6 @@ def _xt_target_workspace(scenario, args):
                                                    int(p["target"] * 0.1))
                 evidence["balance"] = bal
                 evidence["balance_lines"] = xt_planning.balance_lines(bal, {"target": p["target"]})
-                # The uploaded weekly plan, the same arithmetic on the days
-                # ahead instead of the past ones.
-                pc = xt_planning.plan_for_cell(prep, outlook, balance, p["process_key"], p["shift"],
-                                               [d for d in p["source_keys"] if d != owner], p["target"],
-                                               int(p["target"] * 0.1)) if outlook else None
-                evidence["plan"] = pc
-                evidence["plan_lines"] = xt_planning.plan_lines(pc, {"target": p["target"]})
                 for option in evidence["options"]:
                     option["label"], option["tone"] = XT_TARGET_ACTIONS[option["key"]]
                 p.update(evidence=evidence, recommendation=evidence["options"][0])
@@ -5919,7 +5896,7 @@ def _xt_target_workspace(scenario, args):
         # the strategy is argued from it, not from one path at a time.
         table = sorted(({k: v for k, v in b.items() if not k.startswith("_")} for b in balance.values()),
                        key=lambda b: (b["department"].lower(), xt_planning.SHIFTS.index(b["shift"])))
-        cached = memo["standard_targets"] = (cache_key, list(rows.values()), table, _xt_plan_table(prep, settings))
+        cached = memo["standard_targets"] = (cache_key, list(rows.values()), table)
     rows = cached[1]
     direction = args.get("xt_direction")
     direction = direction if direction in ("ib", "ob") else ""
@@ -5938,7 +5915,7 @@ def _xt_target_workspace(scenario, args):
         selected = min(choices, key=lambda p: (risk[p["recommendation"]["key"]], p["delta"]))
     return {"rows": visible, "selected": selected, "shifts": shifts, "direction": direction,
             "shift": shift, "search": search, "sample": sample, "weeks": weeks, "balance": cached[2],
-            "plan_outlook": cached[3],
+            "quarters": None if sample else _xt_quarter_reviews(),
             "windows": sorted(set(XT_EVAL_WINDOWS) | {weeks}), "scenario": scenario,
             "start": prep.window_start, "end": (date.fromisoformat(prep.window_end) - timedelta(days=1)).isoformat(),
             "settings": settings, "model": bedrock_client.enabled(),
@@ -6565,8 +6542,8 @@ your evidence and will check your pick, not the other way round.
 The application has already replayed past shifts. For each standard you get: coverage (the share \
 of replayed shifts that met plan) at each target for the current sources ("curve"), the same for \
 every other department allowed to lend ("options", with how many of its people are trained now \
-and would need training), what the replay's rules alone would do ("replay"), the staffing policy, the season, the forecast and \
-its accuracy, volume in and out of season, training hours per person and cost per hour, and the \
+and would need training), what the replay's rules alone would do ("replay"), the staffing policy, the season, \
+volume in and out of season, training hours per person and cost per hour, and the \
 managers' feedback and track record. Coverage is computed; you do not recompute it.
 
 What the arithmetic cannot weigh and you must:
@@ -6649,7 +6626,6 @@ def _xt_predict_payload(view):
             record[o["process"].strip().lower()].append({
                 "shift": o["shift"], "target": o["proposed_target"],
                 "predicted_coverage": round(o["predicted_coverage"], 3), "achieved_coverage": round(o["achieved"], 3)})
-    forecast = {(f["key"], f["shift"]): f for f in view.get("forecast") or []}
     seasons = settings.get("seasons") or []
     today = prep.today
     sc = view.get("_scenario")
@@ -6676,7 +6652,6 @@ def _xt_predict_payload(view):
         if c["verdict"] == "no_data":
             continue
         key = c["id"].split("|", 1)[0]
-        f = forecast.get((key, c["shift"]))
         items[c["id"]] = {
             "id": c["id"], "process": c["process"], "shift": c["shift"], "owner": c["owner"],
             "current_target": c["target"], "sources": c.get("sources"),
@@ -6704,8 +6679,6 @@ def _xt_predict_payload(view):
                                            "lend_days", "people", "curve")} for o in (c.get("options") or [])[:6]],
             "train_hours_per_person": c.get("train_hours"),
             "volume_by_season": xt_planning.season_volume(prep, key, c["shift"], seasons) if seasons else None,
-            "forecast": {"units_a_day_next_4_weeks": f["forecast"], "trend_pct_a_week": f["trend_pct"],
-                         "accuracy": (f.get("quality") or {}).get("accuracy")} if f else None,
             "manager_feedback": [{"on": (x.get("created_at") or "")[:10], "decision": x["decision"],
                                   "verdict_then": x.get("verdict"), "reason": x.get("reason"),
                                   "reason_kind": x.get("reason_kind")} for x in c.get("feedback") or []],
@@ -6714,10 +6687,6 @@ def _xt_predict_payload(view):
             # The receiving team's volume swing against who SSPOT had rostered,
             # its veteran share, and the pool its busy days call for.
             "labour_balance": c.get("balance"),
-            # The uploaded weekly plan's days ahead: the receiving team's
-            # shortfall on them, the pool that covers it, and how well
-            # plans have called this process before.
-            "weekly_plan_ahead": c.get("plan"),
         }
     return context, items
 
@@ -7564,6 +7533,52 @@ def xt_eval_config_save():
     _XT_PREP_CACHE.clear()
     flash("Evaluation settings saved.", "success")
     return redirect(url_for("cross_training", tab="model"))
+
+
+@application.route("/ld-management/cross-training/model/quarter-review", methods=["POST"])
+def xt_quarter_review_build():
+    """Judge one finished quarter whole and keep the recommendation per
+    standard (xt_planning.quarter_review). Built on request and stored,
+    not on every page: a quarter is thirteen weeks of FCLM, and the
+    prepared data for it is built once here and dropped, never cached
+    beside the eight-week window (the 3 Dec out-of-memory)."""
+    login_id = _require_login()
+    if not login_id:
+        return redirect(url_for("login"))
+    if not _can_manage_xt_definitions(login_id, _effective_role()):
+        return _deny("Only admins, trainers, learning managers, and Senior Operations Managers "
+                     "can build a quarter review.")
+    back = redirect(url_for("cross_training", tab="model", mview="standards") + "#xs-quarter")
+    quarters = {q[0]: q for q in xt_planning.last_quarters(date.today(), 4)}
+    quarter = quarters.get(request.form.get("quarter") or "")
+    if not quarter:
+        flash("Choose a quarter that has finished.", "warning")
+        return back
+    label, start, end = quarter
+    settings = _xt_eval_settings()
+    work = _xt_target_workspace("general", {})
+    paths = [{"process": p["process_key"], "name": p["process"], "shift": p["shift"],
+              "source_departments": p["source_keys"], "target": p["target"], "label": p["label"],
+              "path_id": p["path_id"]}
+             for r in work["rows"] for p in r["shifts"].values() if p.get("process_key")]
+    data = db.load_planning_data(since=start.isoformat(),
+                                 capacity={"lines": settings["capacity"], "share": settings["capacity_share"]},
+                                 with_plan=True)
+    data = xt_processes.roll_up_sm_history(data)
+    prep = xt_planning.Prepared(data, today=end + timedelta(days=1),
+                                window_weeks=((end - start).days + 7) // 7 + 1, shift_hours=settings["shift_hours"])
+    review = xt_planning.quarter_review(prep, paths, start, end, settings)
+    for row, path in zip(review["rows"], paths):
+        row["process"] = path["name"]
+    review.update(built_at=datetime.utcnow().isoformat(timespec="seconds"), built_by=login_id)
+    stored = _json_setting("xt_quarter_reviews")
+    stored[label] = review
+    stored = dict(sorted(stored.items(), reverse=True)[:XT_QUARTER_REVIEWS_KEPT])
+    db.set_app_setting("xt_quarter_reviews", json.dumps(stored), login_id)
+    changes = sum(1 for r in review["rows"] if r["verdict"] in ("increase", "decrease"))
+    flash(f"{label} reviewed on {review['days_with_volume']} days of FCLM: {changes} of {len(review['rows'])} "
+          f"standards would move.", "success" if review["days_with_volume"] else "warning")
+    return back
 
 
 @application.route("/ld-management/cross-training/planning-data/upload", methods=["POST"])

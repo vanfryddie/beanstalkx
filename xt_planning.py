@@ -1541,7 +1541,6 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
         results.append(result)
     _shared_contention(prep, results, settings)
     balance = labour_balance(prep, settings) if scenario is None else {}
-    outlook = plan_outlook(prep, settings) if scenario is None else {}
     for result in results:
         _donor_check(result)
     for result in results:
@@ -1564,11 +1563,8 @@ def evaluate(prep, standards, settings, department=None, shift=None, scenario=No
         band = max(settings["band"], round(result["target"] * settings.get("band_pct", 10.0) / 100.0))
         result["balance"] = balance_for_cell(prep, balance, result["id"].split("|")[0], result["shift"],
                                              list((result.get("weights") or {}).keys()), result["target"], band)
-        result["plan"] = (plan_for_cell(prep, outlook, balance, result["id"].split("|")[0], result["shift"],
-                                        list((result.get("weights") or {}).keys()), result["target"], band)
-                          if outlook else None)
         result["evidence"] = (evidence(result) + diagnosis_lines(result.get("diagnosis"))
-                              + balance_lines(result.get("balance"), result) + plan_lines(result.get("plan"), result))
+                              + balance_lines(result.get("balance"), result))
     processes = sorted({r["process"] for r in results}, key=lambda x: (prep.departments.get(prep.owner.get(_key(x)), "") or "", x))
     changes = [r for r in results if r["verdict"] in ("increase", "decrease", "switch", "hire", "home_only", "hold",
                                                       "fix_rate", "conflict")]
@@ -1713,7 +1709,7 @@ def _quantile(values, q):
     return values[min(len(values) - 1, max(0, int(round(q * (len(values) - 1)))))]
 
 
-def labour_balance(prep, settings=None, keep_day=None):
+def labour_balance(prep, settings=None, keep_day=None, measure="demand"):
     """Per department and shift, over the window: the day-to-day volume of
     its own processes (highest, lowest, the swing between, by weekday),
     the people that volume needed at its veterans' own pace, the people
@@ -1723,7 +1719,7 @@ def labour_balance(prep, settings=None, keep_day=None):
     (overcapacity: veterans could have done that work)."""
     settings = dict(DEFAULTS, **(settings or {}))
     cache = prep.__dict__.setdefault("_balance", {})
-    key = (settings["absence_pct"], keep_day is None)
+    key = (settings["absence_pct"], keep_day is None, measure)
     if keep_day is None and key in cache:
         return cache[key]
     out = {}
@@ -1740,7 +1736,10 @@ def labour_balance(prep, settings=None, keep_day=None):
             units = hours_needed = 0.0
             for p in processes:
                 row = prep.pday.get((d, s, p))
-                volume = prep.demand(row)
+                # The work there was to do (the plan, or what shipped where
+                # nothing was planned), or with measure="units" the work
+                # actually processed.
+                volume = (row.get("units") or 0.0 if row else 0.0) if measure == "units" else prep.demand(row)
                 if not volume:
                     continue
                 pace = prep.rate(p, "vet")[0] or prep.plan_rate(p, row)
@@ -1871,31 +1870,18 @@ def balance_for_cell(prep, balance, process, shift, sources, target, band):
     }
 
 
-# -- the weekly operations plan -----------------------------------------------
+# -- the quarter, looked back on ---------------------------------------------
 #
-# GalaxyBI's weekly plan says how many units each department (IB, OB…)
-# expects a day for this week and the six after, and the rate it plans
-# every process path at (ops_plan.py reads it). It does not say how many
-# of those units a given LDIS process will handle. That share is learnt:
-# on past days with both a plan and FCLM, a process's units over its
-# department's planned units, per weekday. The ratio carries both the
-# process's share of the flow and how far the plan tends to over- or
-# under-call it, so a plan that habitually calls Monday high is corrected
-# by its own record.
-#
-# Whether that beats simply expecting each weekday to look like the past
-# ones is tested, not assumed: each uploaded week is predicted from the
-# others (leave one week out), both ways, and the better of the two is
-# what the forecast uses, with both errors shown. With one week of plans
-# there is nothing to test against; the plan is used and says so.
-
-PLAN_MIN_DAYS = 3
-
-
-def _sunday(day):
-    d = date.fromisoformat(day) if isinstance(day, str) else day
-    return (d - timedelta(days=(d.weekday() + 1) % 7)).isoformat()
-
+# Targets are set from what happened, not from forecast volume: the site
+# has teams that forecast (11 Dec). Week to week the replay judges the last
+# eight weeks, the window a person's proficiency rests on (20 hours in 60
+# days). When a quarter is done, quarter_review judges it whole: on each
+# standard's shifts, the people its receiving team was short at its
+# veterans' own pace on its busy days, once on the work planned (what was
+# there to do) and once on the work processed, and the cross-trainees
+# that covers from its sources' spare. That and no more keeps the veteran
+# share high. The weekly operations plans uploaded give the department's
+# planned units beside what its processes processed.
 
 def _plan_paths(prep, p):
     """The plan's path keys for an LDIS process: the FCLM paths its stream
@@ -1916,242 +1902,120 @@ def _plan_side(prep, p):
     return sides.most_common(1)[0][0] if sides else None
 
 
-def plan_forecast(prep, p):
-    """One process's units a day for the days the plans cover ahead, with
-    how the forecast was made and how well each way would have predicted
-    the uploaded weeks already past. None where no plan names its
-    department."""
-    if not prep.plan:
-        return None
-    side = _plan_side(prep, p)
-    days = (prep.plan.get("days") or {}).get(side) or {}
-    if not side or not days:
-        return None
-    actual = defaultdict(float)
-    by_shift = defaultdict(lambda: defaultdict(float))
-    for (d, s, q), row in prep.pday.items():
-        if q == p and row.get("units"):
-            actual[d] += row["units"]
-            by_shift[date.fromisoformat(d).weekday()][s] += row["units"]
-    today = prep.today.isoformat()
-    past = {d: v for d, v in actual.items() if d < today}
-    known = {d: (past[d], days[d]["assign"]) for d in past if (days.get(d) or {}).get("assign")}
-
-    def ratio(points):
-        by_wd = defaultdict(lambda: [0.0, 0.0])
-        for d, (a, plan) in points.items():
-            wd = date.fromisoformat(d).weekday()
-            by_wd[wd][0] += a
-            by_wd[wd][1] += plan
-        total_a = sum(a for a, _ in points.values())
-        total_p = sum(plan for _, plan in points.values())
-        overall = total_a / total_p if total_p else None
-        return {wd: a / pl if pl else overall for wd, (a, pl) in by_wd.items()}, overall
-
-    def usual(history):
-        by_wd = defaultdict(list)
-        for d, a in history.items():
-            by_wd[date.fromisoformat(d).weekday()].append(a)
-        return {wd: sum(v) / len(v) for wd, v in by_wd.items()}
-
-    weeks = sorted({_sunday(d) for d in known})
-    err_plan = err_hist = base = 0.0
-    tested = 0
-    if len(weeks) >= 2:
-        for w in weeks:
-            train = {d: v for d, v in known.items() if _sunday(d) != w}
-            k_wd, k_all = ratio(train)
-            hist = usual({d: a for d, a in past.items() if _sunday(d) != w})
-            for d, (a, plan) in known.items():
-                if _sunday(d) != w:
-                    continue
-                wd = date.fromisoformat(d).weekday()
-                k = k_wd.get(wd, k_all)
-                if k is None or wd not in hist:
-                    continue
-                err_plan += abs(k * plan - a)
-                err_hist += abs(hist[wd] - a)
-                base += a
-                tested += 1
-    plan_error = round(err_plan / base, 3) if base else None
-    hist_error = round(err_hist / base, 3) if base else None
-    k_wd, k_all = ratio(known)
-    hist = usual(past)
-    if k_all is not None and (plan_error is None or plan_error <= hist_error):
-        method = "plan"
-    elif hist:
-        method = "history"
-    else:
-        return None
-    ahead = []
-    for d in sorted(days):
-        if d < today or not days[d].get("assign"):
-            continue
-        wd = date.fromisoformat(d).weekday()
-        if method == "plan":
-            k = k_wd.get(wd, k_all)
-            units = k * days[d]["assign"]
-        elif wd in hist:
-            units = hist[wd]
-        else:
-            continue
-        ahead.append({"day": d, "units": units, "plan_units": days[d]["assign"]})
-    if len(known) < PLAN_MIN_DAYS and method == "plan":
-        return None
-    rates = prep.plan.get("rates") or {}
-    plan_rate = None
-    for k in _plan_paths(prep, p):
-        weeks_ahead = {w: v for w, v in (rates.get(k) or {}).items() if w >= _sunday(today)}
-        if weeks_ahead:
-            plan_rate = weeks_ahead[min(weeks_ahead)]
-            break
-    return {"side": side, "method": method, "plan_error": plan_error, "history_error": hist_error,
-            "weeks_tested": len(weeks) if tested else 0, "days_known": len(known),
-            "share": round(k_all, 4) if k_all is not None else None,
-            "ahead": ahead, "plan_rate": plan_rate,
-            "shift_split": {wd: {s: v / sum(split.values()) for s, v in split.items()}
-                            for wd, split in by_shift.items() if sum(split.values())}}
+def quarter_of(day):
+    """(label, first day, last day) of the calendar quarter holding `day`."""
+    q = (day.month - 1) // 3
+    start = date(day.year, 3 * q + 1, 1)
+    end = (date(day.year + (q == 3), (3 * q + 3) % 12 + 1, 1)) - timedelta(days=1)
+    return f"{day.year} Q{q + 1}", start, end
 
 
-def plan_outlook(prep, settings=None):
-    """Per department and shift, the days the uploaded plans cover ahead:
-    the units its processes are forecast to handle (plan_forecast), capped
-    at what their machines can take, the people that needs at the
-    veterans' pace, the people it usually has there, and so who is short
-    or spare. The cross-training pool a standard needs for the plan's
-    busy days is balance_for_cell's arithmetic on these days instead of
-    the past ones."""
-    if not prep.plan:
-        return {}
-    cache = prep.__dict__.setdefault("_plan_outlook", {})
-    settings = dict(DEFAULTS, **(settings or {}))
-    key = settings["absence_pct"]
-    if key in cache:
-        return cache[key]
-    balance = labour_balance(prep, settings)
-    out = {}
-    for dept, processes in prep.owned.items():
-        forecasts = {p: plan_forecast(prep, p) for p in processes}
-        forecasts = {p: f for p, f in forecasts.items() if f and f["ahead"]}
-        if not forecasts:
-            continue
-        for shift in SHIFTS:
-            bal = balance.get((dept, shift))
-            if not bal:
-                continue
-            per_day = defaultdict(lambda: {"units": 0.0, "hours": 0.0, "capped": []})
-            for p, f in forecasts.items():
-                pace = prep.rate(p, "vet")[0] or prep.plan_rate(p) or f["plan_rate"]
-                if not pace:
-                    continue
-                for x in f["ahead"]:
-                    wd = date.fromisoformat(x["day"]).weekday()
-                    share = (f["shift_split"].get(wd) or {}).get(shift)
-                    if not share:
-                        continue
-                    units = x["units"] * share
-                    length = prep.length(x["day"], shift)
-                    lines = prep.lines_of.get(p)
-                    if lines:
-                        most = sum(prep.capacity_lines[i]["tph"] for i in lines) * prep.capacity_share * length
-                        if units > most:
-                            per_day[x["day"]]["capped"].append(prep.process_names.get(p, p))
-                            units = most
-                    per_day[x["day"]]["units"] += units
-                    per_day[x["day"]]["hours"] += units / pace
-            if not per_day:
-                continue
-            available = bal["available_median"]
-            days = []
-            for d in sorted(per_day):
-                needed = per_day[d]["hours"] / prep.length(d, shift)
-                days.append({"day": d, "units": round(per_day[d]["units"]), "needed": round(needed, 1),
-                             "available": available, "spare": round(available - needed, 1),
-                             "capped": per_day[d]["capped"]})
-            busiest = max(days, key=lambda x: x["needed"])
-            out[(dept, shift)] = {
-                "department": prep.departments.get(dept, dept), "shift": shift, "days": days,
-                "available": available, "busiest": busiest,
-                "short_days": sum(1 for x in days if x["spare"] < -0.5),
-                "short_high": round(max(0.0, -min(x["spare"] for x in days)), 1),
-                "spare_quiet": round(max(x["spare"] for x in days), 1),
-                "processes": {prep.process_names.get(p, p): {k: f[k] for k in (
-                    "side", "method", "plan_error", "history_error", "weeks_tested", "days_known", "share",
-                    "plan_rate")} for p, f in forecasts.items()},
-                "first_day": days[0]["day"], "last_day": days[-1]["day"],
-            }
-    cache[key] = out
+def last_quarters(today, n=4):
+    """The last `n` quarters ended before `today`, most recent first."""
+    out, day = [], quarter_of(today)[1] - timedelta(days=1)
+    for _ in range(n):
+        q = quarter_of(day)
+        out.append(q)
+        day = q[1] - timedelta(days=1)
     return out
 
 
-def plan_for_cell(prep, outlook, balance, process, shift, sources, target, band):
-    """What the plan ahead says about one standard: the receiving team's
-    shortfall on the plan's busiest shifts, and the pool of cross-trainees
-    that covers it given how often a source person is there (the labour
-    balance's measure). A target well above it trains for volume the plan
-    does not expect; one below it leaves the plan's busy days short."""
-    owner = prep.owner.get(process)
-    dest = outlook.get((owner, shift)) if owner else None
-    if not dest:
-        return None
-    srcs = [balance.get((S, shift)) for S in sources]
-    srcs = [b for b in srcs if b]
-    availability = None
-    if srcs:
-        people = sum(b["people"] for b in srcs)
-        availability = sum(b["available_median"] for b in srcs) / people if people else None
-    pool = math.ceil(dest["short_high"] / availability - 1e-9) if availability and dest["short_high"] else 0
-    f = dest["processes"].get(prep.process_names.get(process, process)) or {}
-    return {
-        "team": dest["department"], "first_day": dest["first_day"], "last_day": dest["last_day"],
-        "busiest_day": dest["busiest"]["day"], "busiest_units": dest["busiest"]["units"],
-        "busiest_needed": dest["busiest"]["needed"], "available": dest["available"],
-        "short_days": dest["short_days"], "days": len(dest["days"]), "short_high": dest["short_high"],
-        "capped_days": sum(1 for x in dest["days"] if x["capped"]),
-        "pool": pool if srcs else None, "method": f.get("method"), "plan_error": f.get("plan_error"),
-        "history_error": f.get("history_error"), "weeks_tested": f.get("weeks_tested"),
-        "plan_rate": f.get("plan_rate"), "vet_rate": prep.rate(process, "vet")[0],
-        "above_plan": bool(srcs) and target > pool + band and target > 0,
-        "below_plan": bool(srcs) and pool > target + band,
-    }
+def quarter_review(prep, paths, start, end, settings=None):
+    """A recommended target for each standard over one finished quarter.
+
+    `paths` are the standards as the workspace shows them: process,
+    shift, source departments and current target. For each, the receiving
+    team's busy-shift shortfall at its veterans' own pace, against who
+    SSPOT rostered (labour_balance on the quarter's days), on the planned
+    work and on the processed work, and the cross-trainees that covers
+    from its sources (balance_for_cell's pool). The recommendation is the
+    planned-work pool: a plan missed for want of people understates the
+    need on processed work alone. A shift a machine capped was planned at
+    what shipped, so it asks for nobody. Within the band of the current
+    target it is kept: a target that moves a head a quarter is noise."""
+    settings = dict(DEFAULTS, **(settings or {}))
+    first, last = start.isoformat(), end.isoformat()
+
+    def keep(d):
+        return first <= d <= last
+    planned = labour_balance(prep, settings, keep, "demand")
+    processed = labour_balance(prep, settings, keep, "units")
+    rows = []
+    for path in paths:
+        p = _key(path["process"])
+        owner = prep.owner.get(p)
+        sources = [_key(d) for d in path.get("source_departments") or () if _key(d) != owner]
+        target = int(path.get("target") or 0)
+        band = max(settings["band"], round(target * settings.get("band_pct", 10.0) / 100.0))
+        bp = balance_for_cell(prep, planned, p, path["shift"], sources, target, band)
+        bd = balance_for_cell(prep, processed, p, path["shift"], sources, target, band)
+        dest = planned.get((owner, path["shift"])) if owner else None
+        row = {"process": path["process"], "shift": path["shift"], "label": path.get("label"),
+               "path_id": path.get("path_id"), "target": target, "band": band,
+               "days": dest["days"] if dest else 0}
+        if not bp or bp["pool_for_busy_days"] is None:
+            row.update(verdict="no_data", recommended=None,
+                       reason=("No volume for this process on the quarter's shifts." if not bp else
+                               "None of its sources has people on this shift to measure."))
+            rows.append(row)
+            continue
+        rec = bp["pool_for_busy_days"]
+        verdict = "keep" if abs(rec - target) <= band else ("increase" if rec > target else "decrease")
+        row.update(verdict=verdict, recommended=target if verdict == "keep" else rec,
+                   pool_planned=rec, pool_processed=bd["pool_for_busy_days"] if bd else None,
+                   short_days=bp["receiving_short_days"], short_busy=bp["receiving_short_busy"],
+                   sources_spare=bp["sources_spare_on_short_days"],
+                   veteran_share=bp["receiving_veteran_share"], team=bp["receiving_team"],
+                   xt_hours_on_spare_days=bp["xt_hours_on_spare_days"])
+        row["reason"] = quarter_reason(row)
+        rows.append(row)
+    covered = len({d for (d, s, p) in prep.pday if first <= d <= last})
+    return {"rows": rows, "start": first, "end": last, "days_with_volume": covered,
+            "days": (end - start).days + 1,
+            "departments": _plan_vs_processed(prep, first, last) if prep.plan else []}
 
 
-def plan_lines(pc, cell):
-    """The plan ahead in the evidence's words."""
-    if not pc:
-        return []
-    when = f"{pc['first_day']} to {pc['last_day']}"
-    lines = []
-    if pc["short_days"]:
-        lines.append(f"The uploaded plan for {when}: {pc['team']} would be short on {pc['short_days']} of "
-                     f"{pc['days']} shifts at its veterans' pace, by up to {pc['short_high']:g} "
-                     f"(busiest {pc['busiest_day']}: {pc['busiest_units']:,} units, {pc['busiest_needed']:g} "
-                     f"people needed, {pc['available']:g} usually there)."
-                     + (f" A pool of {pc['pool']} covers it." if pc["pool"] is not None else ""))
+def quarter_reason(r):
+    """The quarter's verdict in a sentence a senior can argue with."""
+    vs = f" (veteran share {round(r['veteran_share'] * 100)}%)" if r.get("veteran_share") is not None else ""
+    if not r["short_days"]:
+        need = (f"{r['team']} had the people for its own planned work on every shift at its veterans' pace{vs}: "
+                f"cross-trainees there covered absence, not volume.")
     else:
-        lines.append(f"The uploaded plan for {when}: {pc['team']} has the people for every shift at its "
-                     f"veterans' pace (busiest {pc['busiest_day']}: {pc['busiest_needed']:g} needed, "
-                     f"{pc['available']:g} usually there); cross-trainees are cover for absence.")
-    if pc["above_plan"]:
-        lines.append(f"The target of {cell['target']} is above what the plan's volume calls for.")
-    elif pc["below_plan"]:
-        lines.append(f"The target of {cell['target']} is below the {pc['pool']} the plan's busy days call for.")
-    if pc["capped_days"]:
-        lines.append(f"On {pc['capped_days']} of those shifts the plan asks more than the machines can take; "
-                     f"the forecast stops at their capacity, since people beyond it would add nothing.")
-    if pc["method"] == "plan" and pc["plan_error"] is not None:
-        lines.append(f"Plans called this process's days within {round(pc['plan_error'] * 100)}% over "
-                     f"{pc['weeks_tested']} uploaded weeks; past weekdays alone, {round(pc['history_error'] * 100)}%.")
-    elif pc["method"] == "history":
-        lines.append(f"Past weekdays called this process's days better than the plans did "
-                     f"({round(pc['history_error'] * 100)}% against {round(pc['plan_error'] * 100)}%), "
-                     f"so the forecast uses them, on the plan's dates.")
-    else:
-        lines.append("Only one week of plans overlaps FCLM, so how well plans call this process cannot be "
-                     "measured yet: uploading earlier weeks' plans tests it.")
-    if pc["plan_rate"] and pc["vet_rate"]:
-        lines.append(f"The plan rates it at {pc['plan_rate']:g} units an hour; its veterans do {pc['vet_rate']:.0f}.")
-    return lines
+        need = (f"{r['team']} was short on {r['short_days']} of {r['days']} shifts at its veterans' pace, by up to "
+                f"{r['short_busy']:g} on its busy ones{vs}; {r['pool_planned']} cross-trainees from its sources "
+                f"cover that.")
+    if r["pool_processed"] is not None and r["pool_processed"] != r["pool_planned"]:
+        need += f" On the work processed alone it would be {r['pool_processed']}."
+    if r["verdict"] == "keep":
+        return need + f" The target of {r['target']} is within {r['band']} of that: keep it."
+    if r["verdict"] == "decrease":
+        return need + (f" A target of {r['target']} puts cross-trainees on work its veterans could do: "
+                       f"lower it to {r['recommended']}.")
+    return need + f" A target of {r['target']} leaves those shifts short: raise it to {r['recommended']}."
+
+
+def _plan_vs_processed(prep, first, last):
+    """Each department in the uploaded weekly plans over the quarter: the
+    units planned (Assignments) beside the units its LDIS processes
+    processed in FCLM, and how many of the quarter's days a plan covers.
+    Processed counts only processes LDIS maps to that department, so it
+    is that work's share of the plan, not the building's total."""
+    out = []
+    side_of = {}
+    for (d, s, p) in prep.pday:
+        if first <= d <= last and p not in side_of:
+            side_of[p] = _plan_side(prep, p)
+    for side, days in sorted((prep.plan.get("days") or {}).items()):
+        planned_days = {d: v["assign"] for d, v in days.items() if first <= d <= last and v.get("assign")}
+        if not planned_days:
+            continue
+        processed = sum((row.get("units") or 0.0) for (d, s, p), row in prep.pday.items()
+                        if d in planned_days and side_of.get(p) == side)
+        out.append({"department": side, "days": len(planned_days), "planned": round(sum(planned_days.values())),
+                    "processed": round(processed),
+                    "processes": sorted({prep.process_names.get(p, p) for p, sd in side_of.items() if sd == side})})
+    return out
 
 
 # -- one day, planned ahead ---------------------------------------------------
